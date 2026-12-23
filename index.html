@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>스마트 전기안전관리 V3</title>
+<meta name="description" content="현장에서 말하거나 스캔하면 서식 칸이 자동으로 채워지는 스마트 전기안전관리 PWA (별지 1~15호 + 안전공사 참고)">
+<meta name="theme-color" content="#10324f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="전기안전 V3">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main>
+  <header class="app-header">
+    <div>
+      <h1>⚡ 스마트 전기안전관리 <span aria-hidden="true">V3</span></h1>
+      <div class="sub">말하거나 입력하면 칸이 자동으로 채워집니다 · 별지 1~15호 + 안전공사 참고</div>
+    </div>
+    <div class="header-badges">
+      <span class="badge" id="online-badge">온라인</span>
+      <span class="badge local-badge" id="mode-badge">웹 앱 모드</span>
+      <span class="badge" id="overall-badge">작성 서식 0 / 15</span>
+      <button type="button" class="badge install-btn" id="install-btn" hidden>＋ 앱 설치</button>
+    </div>
+  </header>
+
+  <div class="mode-strip" id="mode-strip">🌐 웹 앱 모드 (음성 자동 입력 지원 · 사진 첨부 + 데모 OCR) — 입력한 내용은 이 기기 브라우저에만 저장되며, 홈 화면에 추가하면 앱처럼 열립니다.</div>
+
+  <!-- 상단 1탭 되돌리기 배너 -->
+  <div class="undo-banner" id="undo-banner" role="status" aria-live="polite" hidden>
+    <div class="undo-info">
+      <strong>방금 입력됨</strong>
+      <span id="undo-text"></span>
+    </div>
+    <div class="undo-actions">
+      <button type="button" id="undo-btn">↩ 되돌리기</button>
+      <button type="button" id="undo-close" aria-label="배너 닫기">×</button>
+    </div>
+  </div>
+
+  <!-- 빠른 입력: 음성·스캔·문장 -->
+  <section class="card quick-card" aria-label="음성 및 스캔 입력">
+    <div class="quick-actions">
+      <button type="button" class="voice-btn" id="btn-voice" aria-pressed="false">🎙 음성으로 입력</button>
+      <button type="button" class="scan-btn" id="btn-scan">📷 현장 스캔</button>
+    </div>
+    <div class="live-transcript" id="live-transcript" hidden></div>
+
+    <div class="spoken-row">
+      <input id="spoken" type="text" inputmode="text" autocomplete="off"
+             placeholder='한 번에 여러 항목: "절연저항 120 접지저항 5.2 누설전류 0.4"'>
+      <button type="button" id="btn-apply" class="alt">적용</button>
+    </div>
+
+    <div id="status" class="status-box" role="status">항목을 입력하거나 🎙 음성으로 입력하세요. 예: "1차 전압 22900 2차 전압 380 용량 500"</div>
+
+    <ul class="help-list">
+      <li>항목 예: “절연저항 120 접지저항 5.2 누설전류 0.4”, “R상 45 S상 47 T상 46”</li>
+      <li>명령 예: “별지 9호 이동”, “저장”, “누락 확인”, “되돌리기”, “스캔”</li>
+      <li>잘못 들어가면 위에 뜨는 <strong>↩ 되돌리기</strong>를 한 번 누르세요.</li>
+    </ul>
+  </section>
+
+  <div class="layout">
+    <aside class="side controls">
+      <section class="card">
+        <h2>사업장 · 점검일</h2>
+        <label for="site">사업장명</label>
+        <input id="site" type="text" placeholder="예: 에이스팜 1호" autocomplete="off">
+        <label for="date">점검일</label>
+        <input id="date" type="date">
+        <div class="row-2">
+          <button type="button" id="btn-load" class="alt small">불러오기</button>
+          <button type="button" id="btn-save" class="small">현재 기기 저장</button>
+        </div>
+        <div id="saved-wrap" style="display:none">
+          <h3>저장된 점검 기록</h3>
+          <div class="saved-list" id="saved-list"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>서식 이동</h2>
+        <label for="form-select">서식 선택</label>
+        <select id="form-select"></select>
+        <div class="row-2">
+          <button type="button" id="btn-prev" class="alt small">◀ 이전 서식</button>
+          <button type="button" id="btn-next" class="alt small">다음 서식 ▶</button>
+        </div>
+        <p class="muted" style="margin:10px 0 0">음성으로도 “별지 9호 이동”, “다음 서식”이라고 말할 수 있습니다.</p>
+      </section>
+
+      <section class="card">
+        <h2>점검 · 내보내기</h2>
+        <div class="row-2">
+          <button type="button" id="btn-summary" class="alt small">현재 누락 확인</button>
+          <button type="button" id="btn-summary-all" class="alt small">전체 현황 보기</button>
+        </div>
+        <div class="row-2">
+          <button type="button" id="btn-print-one" class="alt small">현재 서식 인쇄</button>
+          <button type="button" id="btn-print-all" class="alt small">전체 인쇄</button>
+        </div>
+        <a id="btn-export" class="chat-link" download="점검자료.json" href="#">점검자료 JSON 내보내기</a>
+        <p class="muted" style="margin:10px 0 0">공식 제출용이 아닌 현장 기록용입니다. 사진은 자동으로 줄여 저장합니다(최대 900px JPEG). 미측정값은 적합으로 처리하지 않습니다.</p>
+      </section>
+    </aside>
+
+    <div class="content">
+      <div class="chip-row controls" id="chip-row" aria-label="빠른 서식 선택"></div>
+
+      <section class="card" id="active-form-card">
+        <h2>
+          <span id="heading">전기설비 점검결과</span>
+          <span class="pill" id="form-pill">0 / 0</span>
+        </h2>
+        <div class="meta-line">
+          <span id="form-sub">별지 1호</span>
+          <span id="form-pct">0% 입력</span>
+        </div>
+        <div class="progress-wrap"><div class="progress-bar" id="form-bar"></div></div>
+
+        <div class="field-grid" id="fields"></div>
+        <div id="calc-area"></div>
+
+        <label for="note">점검 의견</label>
+        <textarea id="note" placeholder="이상 유무, 조치 필요 사항, 현장 메모"></textarea>
+
+        <label for="review">검토 상태</label>
+        <select id="review">
+          <option value="미검토">미검토</option>
+          <option value="입력 검토 완료">입력 검토 완료</option>
+        </select>
+
+        <h3>첨부 사진</h3>
+        <div id="photos" class="photo-grid"></div>
+
+        <div class="row-2 controls" style="margin-top:14px">
+          <button type="button" id="btn-save-main">현재 서식 저장</button>
+          <button type="button" id="btn-clear-form" class="danger">현재 서식 비우기</button>
+        </div>
+      </section>
+
+      <!-- 현장 카메라 스캔(OCR) -->
+      <section class="card ocr-card" id="ocr-panel">
+        <div class="ocr-head">
+          <h2 style="margin-bottom:0">📷 현장 사진 첨부 · 데모 OCR</h2>
+          <span class="pill local" id="ocr-server-badge">웹 앱 모드 · 서버 OCR 없음</span>
+        </div>
+
+        <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+        <input id="gallery-input" type="file" accept="image/*" hidden>
+
+        <p class="muted" style="margin:8px 0 0">
+          계측기 화면이나 명판을 촬영하면 사진은 900px 이하 JPEG로 압축해 현재 서식에 첨부됩니다.
+          이 웹 앱 모드에는 서버 OCR이 연결되어 있지 않아 사진에서 숫자를 자동으로 읽지는 않습니다 — 수치는 <strong>음성·문장 입력</strong>으로 넣고, 자동 매핑 흐름은 아래 <strong>데모 OCR 테스트</strong>로 바로 체험할 수 있습니다.
+        </p>
+
+        <div class="ocr-actions">
+          <button type="button" id="btn-scan-ocr">📷 카메라 스캔</button>
+          <button type="button" id="btn-gallery" class="alt">🖼 앨범에서 선택</button>
+          <button type="button" id="btn-demo-ocr" class="alt demo-btn">🧪 데모 OCR 테스트</button>
+        </div>
+
+        <div class="ocr-preview-wrap" id="ocr-preview-wrap" hidden>
+          <img id="ocr-preview" alt="스캔한 사진 미리보기">
+        </div>
+
+        <div id="ocr-status" class="status-box" role="status">아직 스캔한 사진이 없습니다. 카메라로 찍거나 데모 OCR 테스트를 눌러 보세요.</div>
+
+        <details class="ocr-raw-wrap" id="ocr-raw-wrap" hidden>
+          <summary>OCR이 읽은 원문 보기</summary>
+          <pre class="ocr-raw" id="ocr-raw"></pre>
+        </details>
+      </section>
+
+      <div id="print-all" class="print-all"></div>
+    </div>
+  </div>
+</main>
+
+<script src="app.js" defer></script>
+</body>
+</html>
