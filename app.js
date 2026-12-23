@@ -443,6 +443,297 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 4-2) 전 서식 자동 라우팅 (Auto-Route)
+  //   서식을 미리 고르지 않아도 항목 이름·맥락 키워드로 알맞은 서식(들)을 찾아
+  //   해당 서식별로 나누어 입력합니다. (여러 서식 혼합 입력도 지원)
+  // ---------------------------------------------------------------------------
+  // 실측/시험 항목 판별: 제조사·형식·용량 같은 명판/사양 항목을 뺀 나머지가 현장 실측·시험값 칸
+  const NON_MEASURED_BASES = new Set([
+    '제조사', '제조번호', '형식', '설비명', '점검사항', '세대 호수', 'CT비',
+    '인버터 형식', '배터리 형식', 'PCS 형식', '충전기 형식',
+    '용량', '정격용량', '설비용량', '설치용량', '정격출력', '입력전압범위'
+  ]);
+
+  function isMeasuredField(name) {
+    const base = baseFieldName(name);
+    if (NON_MEASURED_BASES.has(base)) return false;
+    return true;
+  }
+
+  // 서식별 맥락 키워드 — 항목명에 없는 현장 용어까지 서식 선택에 활용
+  const FORM_KEYWORDS = {
+    0: ['전기설비 점검결과', '전기설비점검결과', '수전', '수전전압', '수전 전압', 'R상', 'S상', 'T상'],
+    1: ['저압 전기설비', '저압전기설비', '저압', '누설전류', '누설 전류'],
+    2: ['고압 전기설비', '고압전기설비', '고압', '절연내력', '내전압'],
+    3: ['변압기', '1차 전압', '2차 전압', '일차 전압', '이차 전압', '대지 절연저항', '유온', '탭', '권선'],
+    4: ['계전기 및 차단기', '계전기및차단기', '계전기', '차단기', '보호계전기', 'CT비', '최소동작치', '동작시간'],
+    5: ['발전설비', '발전기', '비상발전', '비상 발전', '엔진', '축전지'],
+    6: ['적외선 열화상', '적외선', '열화상', '포인트', 'Point'],
+    7: ['전원품질', '전원 품질', '역률', '최대전력', '전류불평형률', '불평형률'],
+    8: ['태양광발전설비', '태양광 발전설비', '태양광', '어레이', '모듈', '인버터', '스트링', '일사', '일사량'],
+    9: ['ESS', '에너지저장장치', '에너지 저장장치', '배터리', 'PCS', 'SOC', 'BMS', 'UPS', '무정전'],
+    10: ['풍력발전설비', '풍력 발전설비', '풍력', '풍력발전기', '풍력 발전기', '블레이드'],
+    11: ['연료전지', '연료 전지', '정격출력', '스택'],
+    12: ['수력발전설비', '수력 발전설비', '수력', '수차', '댐'],
+    13: ['전기자동차 충전시설', '전기자동차충전시설', '전기자동차', '전기 자동차', '충전시설', '충전기', '급속충전', '완속충전', 'EV'],
+    14: ['공동주택 세대', '공동주택세대', '공동주택', '세대 호수', '세대호수', '아파트', '세대']
+  };
+
+  let globalAliasTableCache = null;
+  function buildGlobalAliasTable() {
+    if (globalAliasTableCache) return globalAliasTableCache;
+    const map = new Map();
+    const add = (alias, fk, field) => {
+      const a = String(alias || '').trim();
+      if (!a) return;
+      const key = a.toLowerCase().replace(/\s+/g, '');
+      if (!key) return;
+      let entry = map.get(key);
+      if (!entry) {
+        const regex = aliasToRegex(a);
+        if (!regex) return;
+        entry = { alias: a, key, targets: [], regex, length: a.replace(/\s+/g, '').length };
+        map.set(key, entry);
+      }
+      if (!entry.targets.some(t => t.fk === fk && t.field === field)) entry.targets.push({ fk, field });
+    };
+    for (let fk = 0; fk < FORM_COUNT; fk++) {
+      const fields = FORMS[fk].slice(1);
+      const bases = fields.map(baseFieldName);
+      bases.forEach((base, i) => {
+        const field = fields[i];
+        add(base, fk, field);
+        (EXTRA_ALIASES[base] || []).forEach(al => add(al, fk, field));
+      });
+      for (const generic of GENERIC_ALIASES) {
+        bases.forEach((b, i) => { if (generic.test(b)) add(generic.alias, fk, fields[i]); });
+      }
+    }
+    const table = Array.from(map.values());
+    table.forEach(entry => { entry.forms = Array.from(new Set(entry.targets.map(t => t.fk))); });
+    table.sort((a, b) => b.length - a.length);
+    globalAliasTableCache = table;
+    return table;
+  }
+
+  let keywordTableCache = null;
+  function buildKeywordTable() {
+    if (keywordTableCache) return keywordTableCache;
+    const table = [];
+    Object.keys(FORM_KEYWORDS).forEach(fk => {
+      FORM_KEYWORDS[fk].forEach(kw => {
+        const regex = aliasToRegex(kw);
+        if (!regex) return;
+        const length = kw.replace(/\s+/g, '').length;
+        table.push({ fk: Number(fk), keyword: kw, regex, length, weight: 3 + Math.min(6, length * 0.6) });
+      });
+    });
+    table.sort((a, b) => b.length - a.length);
+    keywordTableCache = table;
+    return table;
+  }
+
+  function findKeywordMatches(text) {
+    const table = buildKeywordTable();
+    const hits = [];
+    for (const entry of table) {
+      entry.regex.lastIndex = 0;
+      let m;
+      let guard = 0;
+      while ((m = entry.regex.exec(text)) !== null) {
+        if (guard++ > 300) break;
+        if (!m[0] || !m[0].length) { entry.regex.lastIndex++; continue; }
+        hits.push({ start: m.index, end: m.index + m[0].length, fk: entry.fk, keyword: entry.keyword, weight: entry.weight });
+      }
+    }
+    hits.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+    const chosen = [];
+    let lastEnd = -1;
+    for (const hit of hits) {
+      if (hit.start < lastEnd) continue;
+      chosen.push(hit);
+      lastEnd = hit.end;
+    }
+    return chosen;
+  }
+
+  function spanDistance(aStart, aEnd, bStart, bEnd) {
+    if (bStart >= aEnd) return bStart - aEnd;
+    if (aStart >= bEnd) return aStart - bEnd;
+    return 0;
+  }
+
+  function computeSentenceRanges(text) {
+    const ranges = [];
+    const sep = /\n+|(?:[.!?](?=\s|$))|(?:그리고|그런데|또)\s+/g;
+    let start = 0;
+    let m;
+    while ((m = sep.exec(text)) !== null) {
+      const end = m.index + m[0].length;
+      if (m.index > start) ranges.push([start, m.index]);
+      start = end;
+    }
+    if (start < text.length) ranges.push([start, text.length]);
+    if (!ranges.length) ranges.push([0, text.length]);
+    return ranges;
+  }
+
+  function sentenceIndexAt(ranges, pos) {
+    for (let i = 0; i < ranges.length; i++) {
+      if (pos >= ranges[i][0] && pos < ranges[i][1]) return i;
+    }
+    return ranges.length - 1;
+  }
+
+  function chooseRoutedField(fields, aliasKey, mergedValues, usedSet) {
+    if (!fields.length) return null;
+    const candidates = fields.filter(f => !usedSet.has(f));
+    const pool = candidates.length ? candidates : fields;
+    for (const f of pool) {
+      const b = baseFieldName(f).toLowerCase().replace(/\s+/g, '');
+      if (b === aliasKey) return f;
+    }
+    for (const f of pool) {
+      if (!String((mergedValues && mergedValues[f]) || '').trim()) return f;
+    }
+    return pool[0];
+  }
+
+  function parseRoutedValues(rawText, options) {
+    const opts = options || {};
+    const text = String(rawText === null || rawText === undefined ? '' : rawText);
+    const currentFk = Number.isInteger(opts.currentFk) ? opts.currentFk : -1;
+    const valuesByForm = opts.valuesByForm || {};
+    const result = [];
+    if (!text.trim()) return result;
+
+    const table = buildGlobalAliasTable();
+    const chosen = findAliasMatches(text, table);
+
+    // 항목명이 없으면 현재 서식의 선택 칸(activeField)에만 숫자 입력 (기존 동작 유지)
+    if (!chosen.length) {
+      if (currentFk >= 0 && currentFk < FORM_COUNT && typeof opts.activeField === 'number' && opts.activeField >= 0) {
+        const formFields = FORMS[currentFk].slice(1);
+        if (opts.activeField < formFields.length) {
+          const field = formFields[opts.activeField];
+          const type = fieldType(field);
+          let value;
+          if (type === 'text') value = extractTextValue(text, field);
+          else if (type === 'ratio') value = extractRatioValue(text);
+          else value = extractNumberValue(text);
+          if (value !== null && value !== undefined && String(value).trim() !== '') {
+            const str = String(value).trim();
+            if (!(type === 'text' && !/[가-힣A-Za-z0-9]/.test(str))) {
+              result.push({ fk: currentFk, updates: [{ field, value: str, raw: text.trim(), fallback: true }] });
+            }
+          }
+        }
+      }
+      return result;
+    }
+
+    const kwHits = findKeywordMatches(text);
+    const uniqueHits = [];
+    chosen.forEach(h => { if (h.entry.forms.length === 1) uniqueHits.push({ start: h.start, end: h.end, fk: h.entry.forms[0] }); });
+
+    // 같은 문장 안의 맥락을 우선하고, 다른 문장의 맥락은 약하게(0.3) 반영
+    const ranges = computeSentenceRanges(text);
+    const hitSentence = chosen.map(h => sentenceIndexAt(ranges, h.start));
+    const kwSentence = kwHits.map(k => sentenceIndexAt(ranges, k.start));
+    const uniqueSentence = uniqueHits.map(u => sentenceIndexAt(ranges, u.start));
+
+    const updatesByForm = new Map();
+    const usedByForm = new Map();
+    const getUpdates = fk => { if (!updatesByForm.has(fk)) updatesByForm.set(fk, []); return updatesByForm.get(fk); };
+    const getUsed = fk => { if (!usedByForm.has(fk)) usedByForm.set(fk, new Set()); return usedByForm.get(fk); };
+
+    const contextScore = (fk, hit, hitIdx) => {
+      let score = 0;
+      for (let i = 0; i < kwHits.length; i++) {
+        const kw = kwHits[i];
+        if (kw.fk !== fk) continue;
+        const d = spanDistance(hit.start, hit.end, kw.start, kw.end);
+        if (d > 160) continue;
+        const w = kwSentence[i] === hitSentence[hitIdx] ? 1 : 0.3;
+        score += w * kw.weight / (1 + d / 8);
+      }
+      for (let i = 0; i < uniqueHits.length; i++) {
+        const uh = uniqueHits[i];
+        if (uh.start === hit.start || uh.fk !== fk) continue;
+        const d = spanDistance(hit.start, hit.end, uh.start, uh.end);
+        if (d > 160) continue;
+        const w = uniqueSentence[i] === hitSentence[hitIdx] ? 1 : 0.3;
+        score += w * 3.0 / (1 + d / 8);
+      }
+      return score;
+    };
+
+    chosen.forEach((hit, i) => {
+      // 1) 서식(fk)별 점수: 항목명 일치 + 맥락 키워드 + 단서 항목 + 현재 서식 가산
+      const formScores = new Map();
+      for (const t of hit.entry.targets) {
+        const base = baseFieldName(t.field).toLowerCase().replace(/\s+/g, '');
+        let s = contextScore(t.fk, hit, i);
+        if (base === hit.entry.key) s += 1.5;
+        if (t.fk === currentFk) s += 1.0;
+        if (hit.entry.forms.length === 1) s += 2.0; // 별칭 자체가 한 서식에만 있는 항목
+        if (!formScores.has(t.fk) || s > formScores.get(t.fk) + 1e-9) formScores.set(t.fk, s);
+      }
+      let bestFk = null;
+      let bestScore = -Infinity;
+      for (const [fk, s] of formScores.entries()) {
+        if (s > bestScore + 1e-9) { bestFk = fk; bestScore = s; }
+        else if (Math.abs(s - bestScore) <= 1e-9) {
+          // 동점이면 현재 서식 → 낮은 별지 번호
+          if (fk === currentFk && bestFk !== currentFk) bestFk = fk;
+          else if (bestFk !== currentFk && fk < bestFk) bestFk = fk;
+        }
+      }
+      if (bestFk === null) return;
+
+      // 2) 그 서식 안에서 항목 선택 (별칭 일치 → 비어 있는 항목 → 첫 항목)
+      const fieldsInForm = hit.entry.targets.filter(t => t.fk === bestFk).map(t => t.field);
+      const merged = Object.assign({}, valuesByForm[bestFk] || {});
+      getUpdates(bestFk).forEach(u => { merged[u.field] = u.value; });
+      const used = getUsed(bestFk);
+      const field = chooseRoutedField(fieldsInForm, hit.entry.key, merged, used);
+      if (!field) return;
+
+      // 3) 값 추출
+      const end = i + 1 < chosen.length ? chosen[i + 1].start : text.length;
+      const segment = text.slice(hit.end, end);
+      const type = fieldType(field);
+      let value;
+      if (type === 'text') value = extractTextValue(segment, field);
+      else if (type === 'ratio') value = extractRatioValue(segment);
+      else value = extractNumberValue(segment);
+      if (value === null || value === undefined) return;
+      const str = String(value).trim();
+      if (!str) return;
+      if (type === 'text' && !/[가-힣A-Za-z0-9]/.test(str)) return;
+      // 같은 문장에서 같은 항목을 다시 말하면 나중 값을 최종값으로 (기존 파서와 동일)
+      const existing = used.has(field) ? getUpdates(bestFk).find(u => u.field === field) : null;
+      if (existing) {
+        existing.value = str;
+        existing.raw = segment.trim();
+      } else {
+        getUpdates(bestFk).push({ field, value: str, raw: segment.trim(), matched: hit.entry.alias });
+        used.add(field);
+      }
+    });
+
+    Array.from(updatesByForm.keys()).sort((a, b) => a - b).forEach(fk => {
+      const ups = updatesByForm.get(fk);
+      if (ups.length) result.push({ fk, updates: ups });
+    });
+    return result;
+  }
+
+  function formDisplayName(fk) {
+    return `별지 ${fk + 1}호 ${FORMS[fk][0]}`;
+  }
+
+  // ---------------------------------------------------------------------------
   // 5) 음성/문장 명령 파서 ("별지 9호 이동", "저장", "누락 확인" 등)
   // ---------------------------------------------------------------------------
   function parseSmallNumber(token) {
@@ -564,6 +855,12 @@
     findAliasMatches,
     parseFieldValues,
     parseSentence: parseFieldValues,
+    parseRoutedValues,
+    isMeasuredField,
+    FORM_KEYWORDS,
+    buildGlobalAliasTable,
+    buildKeywordTable,
+    formDisplayName,
     parseCommands,
     koreanToNumber,
     parseKoreanInt,
@@ -710,11 +1007,58 @@
         $('date').value = item.date;
         persistLastSiteDate();
         loadSite(false);
+        const card = $('active-form-card');
+        if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setStatus(`${item.site} (${item.date}) 저장 기록을 불러왔습니다!`, 'ok');
       };
-      acts.append(btn);
+
+      // 삭제: 브라우저 확인창(confirm) 없이 4초 안에 두 번 누르는 2단계 확인
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'danger small';
+      del.textContent = '삭제';
+      let delTimer = null;
+      del.onclick = () => {
+        if (del.dataset.armed !== '1') {
+          del.dataset.armed = '1';
+          del.textContent = '한 번 더 누르면 삭제';
+          setStatus(`${item.site} (${item.date}) 저장 기록을 삭제하려면 4초 안에 버튼을 한 번 더 눌러 주세요.`, 'warn');
+          clearTimeout(delTimer);
+          delTimer = setTimeout(() => {
+            if (del.dataset.armed === '1') {
+              delete del.dataset.armed;
+              del.textContent = '삭제';
+            }
+          }, 4000);
+          return;
+        }
+        clearTimeout(delTimer);
+        deleteSavedRecord(item.site, item.date);
+      };
+      acts.append(btn, del);
       row.append(info, acts);
       list.append(row);
     });
+  }
+
+  function deleteSavedRecord(site, date) {
+    for (let fk = 0; fk < FORM_COUNT; fk++) {
+      try {
+        localStorage.removeItem(`${STORAGE_PREFIX}:${site}:${date}:f${fk}`);
+        localStorage.removeItem(`safety-v2:${site}:${date}:f${fk}`);
+      } catch (e) { /* ignore */ }
+    }
+    const arr = loadIndex().filter(item => !(item.site === site && item.date === date));
+    try { localStorage.setItem(INDEX_KEY, JSON.stringify(arr)); } catch (e) { /* ignore */ }
+    const curSite = $('site') ? $('site').value.trim() : '';
+    const curDate = $('date') ? $('date').value : '';
+    if (curSite === site && curDate === date) {
+      cache = {};
+      render();
+    }
+    renderSavedList();
+    updateOverallBadge();
+    setStatus(`${site} (${date}) 저장 기록을 삭제했습니다.`, 'ok');
   }
 
   function countFilled(fk) {
@@ -722,6 +1066,24 @@
     const names = FORMS[fk].slice(1);
     const filled = names.filter(n => String(r.values[n] || '').trim() !== '').length;
     return { filled, total: names.length };
+  }
+
+  // 서식별 자동 입력 / 남은 실측·미입력 통계
+  function formStats(fk) {
+    const rec = getRec(fk);
+    const fields = FORMS[fk].slice(1);
+    const filledFields = [];
+    const missingAll = [];
+    const missingMeasured = [];
+    fields.forEach(name => {
+      const filled = String(rec.values[name] || '').trim() !== '';
+      if (filled) filledFields.push(name);
+      else {
+        missingAll.push(name);
+        if (isMeasuredField(name)) missingMeasured.push(name);
+      }
+    });
+    return { filled: filledFields.length, total: fields.length, filledFields, missingAll, missingMeasured };
   }
 
   function updateOverallBadge() {
@@ -732,28 +1094,43 @@
     }
     const badge = $('overall-badge');
     if (badge) badge.textContent = `작성 서식 ${doneForms} / ${FORM_COUNT}`;
+    const sp = $('summary-panel');
+    if (sp && !sp.hidden) renderSummaryPanel();
   }
 
-  function saveCurrentForm(silent) {
+  function saveFormRec(fk, silent) {
     const s = $('site').value.trim();
     const d = $('date').value;
     if (!s || !d) {
       if (!silent) setStatus('먼저 사업장명과 점검일을 입력하세요.', 'warn');
       return false;
     }
-    const fk = formKey(idx);
     const sk = recStorageKey(fk);
     try {
       localStorage.setItem(sk, JSON.stringify(getRec(fk)));
       saveIndexEntry(s, d);
       renderSavedList();
       updateOverallBadge();
-      if (!silent) setStatus(`[${FORMS[idx][0]}] 저장했습니다.`, 'ok');
       return true;
     } catch (e) {
       if (!silent) setStatus('저장 공간이 부족합니다. 사진 수를 줄이거나 JSON으로 내보내세요.', 'warn');
       return false;
     }
+  }
+
+  function saveCurrentForm(silent) {
+    const fk = formKey(idx);
+    const ok = saveFormRec(fk, true);
+    if (!ok) {
+      if (!silent) {
+        const s = $('site').value.trim();
+        const d = $('date').value;
+        setStatus(s && d ? '저장 공간이 부족합니다. 사진 수를 줄이거나 JSON으로 내보내세요.' : '먼저 사업장명과 점검일을 입력하세요.', 'warn');
+      }
+      return false;
+    }
+    if (!silent) setStatus(`[${FORMS[idx][0]}] 저장했습니다.`, 'ok');
+    return true;
   }
 
   function scheduleAutoSave() {
@@ -830,6 +1207,14 @@
     }
     if ($('form-pct')) $('form-pct').textContent = `${pct}% 입력`;
     if ($('form-bar')) $('form-bar').style.width = `${pct}%`;
+    const rem = $('form-remaining');
+    if (rem) {
+      const fs = formStats(fk);
+      rem.textContent = fs.missingMeasured.length
+        ? `실측 미입력 ${fs.missingMeasured.length}개`
+        : (fs.missingAll.length ? `일반 항목 미입력 ${fs.missingAll.length}개` : '실측 완료');
+      rem.classList.toggle('warn-text', fs.missingMeasured.length > 0);
+    }
   }
 
   function initSelectors() {
@@ -964,12 +1349,13 @@
   // ---------------------------------------------------------------------------
   // 하이라이트 · 되돌리기 배너
   // ---------------------------------------------------------------------------
-  function flashFields(fieldNames, cls) {
+  function flashFields(fieldNames, cls, ms) {
     const klass = cls || 'just-filled';
+    const hold = typeof ms === 'number' ? ms : 2000;
     fieldNames.forEach(name => {
       const item = Array.from(document.querySelectorAll('#fields .field-item')).find(el => el.dataset.field === name);
       if (!item) return;
-      item.classList.remove('just-filled', 'just-undone');
+      item.classList.remove('just-filled', 'just-undone', 'finish-target');
       // reflow로 애니메이션 재시작
       void item.offsetWidth;
       item.classList.add(klass);
@@ -979,21 +1365,51 @@
       const timer = setTimeout(() => {
         item.classList.remove(klass);
         fieldFlashTimers.delete(key);
-      }, 2000);
+      }, hold);
       fieldFlashTimers.set(key, timer);
     });
   }
 
-  function showUndoBanner(labelText, changedFields) {
+  function showUndoBanner(labelText, changedFields, opts) {
+    const options = opts || {};
     const banner = $('undo-banner');
     const textEl = $('undo-text');
     if (!banner || !textEl) return;
+    if ($('undo-title')) $('undo-title').textContent = options.title || '방금 입력됨';
     textEl.textContent = labelText;
     banner.hidden = false;
     banner.dataset.fields = JSON.stringify(changedFields || []);
+
+    const jumps = $('undo-jumps');
+    if (jumps) {
+      jumps.replaceChildren();
+      const list = options.jumps || [];
+      jumps.hidden = list.length === 0;
+      list.forEach(j => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'undo-jump';
+        b.textContent = j.label;
+        b.dataset.fk = String(j.fk);
+        b.onclick = () => jumpToForm(j.fk);
+        jumps.append(b);
+      });
+    }
+    const fin = $('undo-finish');
+    if (fin) {
+      if (options.finishFk !== null && options.finishFk !== undefined) {
+        fin.hidden = false;
+        fin.dataset.fk = String(options.finishFk);
+        fin.onclick = () => openFinish(options.finishFk);
+      } else {
+        fin.hidden = true;
+        delete fin.dataset.fk;
+        fin.onclick = null;
+      }
+    }
     clearTimeout(undoBannerTimer);
-    // 20초 뒤 배너만 숨김(되돌리기 스택은 유지, 음성 "되돌리기"로 가능)
-    undoBannerTimer = setTimeout(() => { hideUndoBanner(); }, 20000);
+    // 25초 뒤 배너만 숨김(되돌리기 스택은 유지, 음성 "되돌리기"로 가능)
+    undoBannerTimer = setTimeout(() => { hideUndoBanner(); }, 25000);
   }
 
   function hideUndoBanner() {
@@ -1002,71 +1418,270 @@
     clearTimeout(undoBannerTimer);
   }
 
+  function jumpToForm(fk) {
+    if (!(fk >= 0 && fk < FORM_COUNT)) return;
+    idx = fk;
+    activeField = 0;
+    render();
+    const card = $('active-form-card');
+    if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setStatus(`[${formDisplayName(fk)}] 서식으로 이동했습니다.`, 'ok');
+  }
+
+  // 실측 마무리: 해당 서식으로 이동해 첫 빈 실측 칸(없으면 첫 빈 칸)으로 스크롤 + 포커스 + 하이라이트
+  function openFinish(fk) {
+    if (!(fk >= 0 && fk < FORM_COUNT)) return null;
+    const fs = formStats(fk);
+    const names = FORMS[fk].slice(1);
+    const targetField = fs.missingMeasured[0] || fs.missingAll[0] || null;
+    idx = fk;
+    activeField = targetField ? Math.max(0, names.indexOf(targetField)) : 0;
+    render();
+    const card = $('active-form-card');
+    if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!targetField) {
+      setStatus(`[${formDisplayName(fk)}] 비어 있는 칸이 없습니다. 모든 항목이 입력되었습니다.`, 'ok');
+      return null;
+    }
+    const items = document.querySelectorAll('#fields .field-item');
+    const item = Array.from(items).find(el => el.dataset.field === targetField);
+    if (item) {
+      if (typeof item.scrollIntoView === 'function') item.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      flashFields([targetField], 'finish-target', 3200);
+    }
+    const inputs = $('fields').querySelectorAll('input');
+    const input = inputs[activeField];
+    if (input && typeof input.focus === 'function') {
+      try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
+    }
+    const kind = fs.missingMeasured.length ? '실측 칸' : '빈 칸';
+    setStatus(`[${formDisplayName(fk)}] 실측 마무리 — 첫 ${kind} "${baseFieldName(targetField)}"을(를) 입력하세요. 남은 실측 ${fs.missingMeasured.length}개`, 'ok');
+    return targetField;
+  }
+
+  function renderSummaryPanel() {
+    const list = $('summary-list');
+    if (!list) return;
+    list.replaceChildren();
+    const all = [];
+    for (let fk = 0; fk < FORM_COUNT; fk++) all.push({ fk, st: formStats(fk) });
+    const started = all.filter(x => x.st.filled > 0).length;
+    const needFinish = all.filter(x => x.st.filled > 0 && x.st.missingMeasured.length > 0).length;
+    // 자동 입력이 있는 서식 먼저, 나머지는 별지 순서
+    const ordered = all.filter(x => x.st.filled > 0).concat(all.filter(x => x.st.filled === 0));
+    ordered.forEach(({ fk, st }) => {
+      const row = document.createElement('div');
+      row.className = 'summary-row' + (st.filled > 0 ? ' is-started' : '');
+      row.dataset.fk = String(fk);
+
+      const info = document.createElement('div');
+      info.className = 'summary-info';
+      const title = document.createElement('strong');
+      title.textContent = formDisplayName(fk);
+      const badges = document.createElement('div');
+      badges.className = 'summary-badges';
+
+      const bAuto = document.createElement('span');
+      bAuto.className = 'pill' + (st.filled > 0 ? ' done' : '');
+      bAuto.textContent = `자동 입력됨 ${st.filled}/${st.total}`;
+      badges.append(bAuto);
+
+      const bRem = document.createElement('span');
+      bRem.className = 'pill' + (st.missingMeasured.length ? ' warn' : ' done');
+      bRem.textContent = `남은 실측·미입력 ${st.missingMeasured.length}개`;
+      badges.append(bRem);
+      if (!st.missingMeasured.length && st.missingAll.length) {
+        const bSpec = document.createElement('span');
+        bSpec.className = 'pill';
+        bSpec.textContent = `일반 항목 미입력 ${st.missingAll.length}개`;
+        badges.append(bSpec);
+      }
+      if (!st.missingAll.length) {
+        const bDone = document.createElement('span');
+        bDone.className = 'pill done';
+        bDone.textContent = '전 항목 입력 완료';
+        badges.append(bDone);
+      }
+      info.append(title, badges);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'alt small summary-finish';
+      btn.textContent = '실측 마무리 열기';
+      btn.onclick = () => openFinish(fk);
+
+      row.append(info, btn);
+      list.append(row);
+    });
+    if ($('summary-panel-pill')) $('summary-panel-pill').textContent = `${started} / ${FORM_COUNT}`;
+    if ($('summary-lead')) {
+      $('summary-lead').textContent = `작성 시작 ${started}/${FORM_COUNT}개 서식 · 실측 마무리가 필요한 서식 ${needFinish}개. '실측 마무리 열기'를 누르면 그 서식의 첫 빈 실측 칸으로 이동합니다.`;
+    }
+  }
+
+  function openSummaryPanel() {
+    const panel = $('summary-panel');
+    if (!panel) return;
+    panel.hidden = false;
+    renderSummaryPanel();
+    if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
   function undoLast() {
     const snap = undoStack.pop();
     if (!snap) {
       setStatus('되돌릴 입력이 없습니다.', 'warn');
       return '되돌릴 입력이 없습니다.';
     }
+    const forms = Array.isArray(snap.forms) ? snap.forms : [{
+      fk: snap.fk,
+      values: snap.values,
+      review: snap.review,
+      note: snap.note,
+      photosLen: snap.photosLen,
+      changedFields: snap.changedFields || []
+    }];
     idx = snap.idx;
-    const rec = getRec(snap.fk);
-    rec.values = Object.assign({}, snap.values);
-    rec.note = snap.note;
-    rec.review = snap.review;
-    if (Array.isArray(rec.photos) && rec.photos.length > snap.photosLen) {
-      rec.photos = rec.photos.slice(0, snap.photosLen);
-    }
-    saveCurrentForm(true);
+    const allChanged = [];
+    forms.forEach(f => {
+      const rec = getRec(f.fk);
+      rec.values = Object.assign({}, f.values);
+      rec.note = f.note || '';
+      rec.review = f.review || '미검토';
+      if (Array.isArray(rec.photos) && rec.photos.length > f.photosLen) {
+        rec.photos = rec.photos.slice(0, f.photosLen);
+      }
+      saveFormRec(f.fk, true);
+      (f.changedFields || []).forEach(n => { if (!allChanged.includes(n)) allChanged.push(n); });
+    });
     render();
-    flashFields(snap.changedFields, 'just-undone');
+    const curSnap = forms.find(f => f.fk === formKey(idx));
+    if (curSnap) flashFields(curSnap.changedFields, 'just-undone');
     hideUndoBanner();
-    const msg = `되돌렸습니다: ${snap.changedFields.map(baseFieldName).join(', ')}`;
+    const msg = `되돌렸습니다: ${allChanged.map(baseFieldName).join(', ')}`;
     setStatus(msg, 'ok');
     return msg;
   }
 
   // ---------------------------------------------------------------------------
-  // 다중 항목 즉시 적용 (confirm 없음)
+  // 다중 항목 즉시 적용 (confirm 없음) — 전 서식 자동 라우팅 + 통합 되돌리기
   // ---------------------------------------------------------------------------
   function applyUpdates(updates, opts) {
-    const options = opts || {};
-    const fk = formKey(idx);
-    const rec = getRec(fk);
-    const validFields = new Set(FORMS[idx].slice(1));
-    const prev = {
-      idx,
-      fk,
-      values: Object.assign({}, rec.values),
-      review: rec.review,
-      note: rec.note || '',
-      photosLen: (rec.photos || []).length,
-      changedFields: []
-    };
-    const applied = [];
-    for (const u of updates) {
-      if (!u || !validFields.has(u.field)) continue;
-      const val = String(u.value === null || u.value === undefined ? '' : u.value).trim();
-      if (!val) continue;
-      rec.values[u.field] = val;
-      rec.review = '미검토';
-      prev.changedFields.push(u.field);
-      applied.push({ field: u.field, value: val, prev: prev.values[u.field] || '' });
-    }
-    if (!applied.length) return [];
+    return applyRouted([{ fk: formKey(idx), updates }], opts).applied;
+  }
 
-    undoStack.push(prev);
+  function applyRouted(routes, opts) {
+    const options = opts || {};
+    const prevIdx = idx;
+    const cleanRoutes = [];
+    for (const route of (routes || [])) {
+      const fk = route && route.fk;
+      if (!(Number.isInteger(fk) && fk >= 0 && fk < FORM_COUNT)) continue;
+      const validFields = new Set(FORMS[fk].slice(1));
+      const updates = [];
+      for (const u of (route.updates || [])) {
+        if (!u || !validFields.has(u.field)) continue;
+        const val = String(u.value === null || u.value === undefined ? '' : u.value).trim();
+        if (!val) continue;
+        updates.push({ field: u.field, value: val });
+      }
+      if (updates.length) cleanRoutes.push({ fk, updates });
+    }
+    if (!cleanRoutes.length) return { applied: [], routes: [], moved: false };
+
+    const snapForms = [];
+    const appliedAll = [];
+    for (const route of cleanRoutes) {
+      const fk = route.fk;
+      const rec = getRec(fk);
+      const snapshot = {
+        fk,
+        values: Object.assign({}, rec.values),
+        review: rec.review,
+        note: rec.note || '',
+        photosLen: (rec.photos || []).length,
+        changedFields: []
+      };
+      for (const u of route.updates) {
+        rec.values[u.field] = u.value;
+        rec.review = '미검토';
+        if (!snapshot.changedFields.includes(u.field)) snapshot.changedFields.push(u.field);
+        appliedAll.push({ fk, field: u.field, value: u.value, prev: snapshot.values[u.field] || '' });
+      }
+      snapForms.push(snapshot);
+    }
+
+    undoStack.push({
+      idx: prevIdx,
+      forms: snapForms,
+      changedFields: snapForms.reduce((acc, f) => acc.concat(f.changedFields), [])
+    });
     if (undoStack.length > 10) undoStack.shift();
 
-    const saved = saveCurrentForm(true);
+    let allSaved = true;
+    for (const f of snapForms) {
+      if (!saveFormRec(f.fk, true)) allSaved = false;
+    }
+
+    const single = snapForms.length === 1;
+    const moved = single && formKey(prevIdx) !== snapForms[0].fk;
+    if (moved) {
+      idx = snapForms[0].fk;
+      activeField = 0;
+    }
     render();
-    flashFields(prev.changedFields);
-    const shortLine = applied.map(a => `${baseFieldName(a.field)} ${a.value}`).join(' · ');
-    const fullLine = applied.map(a => `${a.field} = ${a.value}`).join(' · ');
-    showUndoBanner(`${options.label || '입력'} · ${shortLine}`, prev.changedFields);
-    let msg = `${options.label || '입력'}: ${fullLine}`;
-    if (!saved) msg += ' (사업장명을 입력하면 기기에 자동 저장됩니다)';
+    const curFk = formKey(idx);
+    const curSnap = snapForms.find(f => f.fk === curFk);
+    if (curSnap) flashFields(curSnap.changedFields, 'just-filled', 2200);
+
+    const label = options.label || '입력';
+    const shortLine = appliedAll.map(a => `${baseFieldName(a.field)} ${a.value}`).join(' · ');
+    let bannerText;
+    let finishFk = null;
+    const jumps = [];
+    if (single) {
+      const fk = snapForms[0].fk;
+      const fs = formStats(fk);
+      bannerText = `${label} · ${formDisplayName(fk)}에 ${snapForms[0].changedFields.length}개 자동 입력됨`;
+      if (fs.missingMeasured.length) {
+        bannerText += ` · 남은 실측/미입력 ${fs.missingMeasured.length}개`;
+        finishFk = fk;
+      }
+      bannerText += ` · ${shortLine}`;
+    } else {
+      const primaryFk = snapForms.some(f => f.fk === curFk) ? curFk : snapForms[0].fk;
+      const parts = snapForms.map(f => `별지 ${f.fk + 1}호 ${f.changedFields.length}개`).join(' · ');
+      const fs = formStats(primaryFk);
+      bannerText = `${label} · ${parts} 자동 입력됨`;
+      if (fs.missingMeasured.length) {
+        bannerText += ` · 남은 실측/미입력 ${fs.missingMeasured.length}개`;
+        finishFk = primaryFk;
+      }
+      snapForms.forEach(f => jumps.push({ fk: f.fk, label: `별지 ${f.fk + 1}호 보기` }));
+    }
+    showUndoBanner(bannerText, snapForms.reduce((acc, f) => acc.concat(f.changedFields), []), {
+      title: label,
+      jumps,
+      finishFk
+    });
+
+    let msg;
+    if (single) {
+      const fullLine = appliedAll.map(a => `${a.field} = ${a.value}`).join(' · ');
+      msg = moved
+        ? `${label}: ${formDisplayName(snapForms[0].fk)}(으)로 자동 이동 — ${fullLine}`
+        : `${label}: ${fullLine}`;
+    } else {
+      msg = `${label}: ` + snapForms.map(f => `[별지 ${f.fk + 1}호 ${FORMS[f.fk][0]}] ` + f.changedFields.map(fd => `${fd} = ${getRec(f.fk).values[fd]}`).join(', ')).join(' / ');
+    }
+    if (!allSaved) msg += ' (사업장명을 입력하면 기기에 자동 저장됩니다)';
     setStatus(msg, 'ok');
-    return applied;
+
+    return {
+      applied: appliedAll,
+      routes: snapForms.map(f => ({ fk: f.fk, count: f.changedFields.length, fields: f.changedFields })),
+      moved
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1092,6 +1707,7 @@
       lines.push(`별지 ${fk + 1}호 ${FORMS[fk][0]}: ${filled}/${total}`);
     }
     setStatus(`전체 작성 현황 (시작 ${started}/${FORM_COUNT}개 서식)\n` + lines.join('\n'));
+    openSummaryPanel();
   }
 
   function executeCommand(cmd, source) {
@@ -1162,7 +1778,7 @@
 
   function handleUtterance(raw, source) {
     const text = String(raw === null || raw === undefined ? '' : raw).trim();
-    const out = { applied: [], commands: [], summaryText: '' };
+    const out = { applied: [], commands: [], summaryText: '', routes: [] };
     if (!text) return out;
 
     const parsed = parseCommands(text);
@@ -1171,19 +1787,19 @@
 
     const remainder = parsed.remainder;
     if (remainder) {
-      const formFields = FORMS[idx].slice(1);
-      const rec = getRec(formKey(idx));
-      const updates = parseFieldValues(remainder, formFields, {
-        values: rec.values,
-        activeField
-      });
-      if (updates.length) {
+      // 현재 서식에 갇히지 않고 전 서식(별지 1~15호)을 탐색해 알맞은 서식(들)에 자동 입력
+      const currentFk = formKey(idx);
+      const valuesByForm = {};
+      for (let fk = 0; fk < FORM_COUNT; fk++) valuesByForm[fk] = getRec(fk).values;
+      const routes = parseRoutedValues(remainder, { currentFk, activeField, valuesByForm });
+      if (routes.length) {
         const label = source === 'voice' ? '음성 입력' : '문장 입력';
-        const applied = applyUpdates(updates, { label, source });
-        out.applied = applied;
-        out.summaryText = applied.map(a => `${baseFieldName(a.field)} ${a.value}`).join(' · ');
+        const res = applyRouted(routes, { label, source });
+        out.applied = res.applied;
+        out.routes = res.routes;
+        out.summaryText = res.applied.map(a => `${baseFieldName(a.field)} ${a.value}`).join(' · ');
       } else if (!parsed.commands.length) {
-        setStatus(`"${remainder}"에서 항목을 찾지 못했습니다. 예: "절연저항 120 접지저항 5.2 누설전류 0.4"`, 'warn');
+        setStatus(`"${remainder}"에서 항목을 찾지 못했습니다. 항목 이름과 값을 함께 말해 보세요. 예: "절연저항 120 접지저항 5.2 누설전류 0.4", "태양광 인버터 형식 SMA 정격용량 50"`, 'warn');
       }
     }
     return out;
@@ -1486,47 +2102,53 @@
 
   function applyOcrResult(data, label) {
     const tag = label || 'OCR';
-    const fields = FORMS[idx].slice(1);
-    const rec = getRec(formKey(idx));
     const rawText = data && typeof data.raw_text === 'string' ? data.raw_text : '';
     showOcrRaw(rawText);
 
-    const updates = [];
-    const seen = new Set();
+    const currentFk = formKey(idx);
+    const valuesByForm = {};
+    for (let fk = 0; fk < FORM_COUNT; fk++) valuesByForm[fk] = getRec(fk).values;
+    const updatesByFk = new Map();
+    const seenByFk = new Map();
+    const addUpdate = (fk, u) => {
+      if (!seenByFk.has(fk)) seenByFk.set(fk, new Set());
+      const seen = seenByFk.get(fk);
+      if (seen.has(u.field)) return;
+      seen.add(u.field);
+      if (!updatesByFk.has(fk)) updatesByFk.set(fk, []);
+      updatesByFk.get(fk).push(u);
+    };
+
+    // 1) 서버 OCR이 서식 항목명으로 바로 준 값 (현재 서식 기준)
     const valuesObj = data && data.values && typeof data.values === 'object' ? data.values : {};
-    for (const field of fields) {
-      if (Object.prototype.hasOwnProperty.call(valuesObj, field)) {
-        const v = valuesObj[field];
-        if (v === null || v === undefined) continue;
-        let s = String(v).trim();
-        if (!s) continue;
-        // 서버가 단위를 붙여 보내도 숫자 항목은 숫자만 남김 (예: "120 MΩ" → "120")
-        const type = fieldType(field);
-        if (type === 'number' || type === 'ratio') {
-          const normalized = type === 'ratio' ? extractRatioValue(s) : extractNumberValue(s);
-          if (normalized !== null && normalized !== undefined && String(normalized).trim() !== '') {
-            s = String(normalized).trim();
-          }
-        }
-        updates.push({ field, value: s, source: 'vision' });
-        seen.add(field);
+    FORMS[idx].slice(1).forEach(field => {
+      if (!Object.prototype.hasOwnProperty.call(valuesObj, field)) return;
+      const v = valuesObj[field];
+      if (v === null || v === undefined) return;
+      let s = String(v).trim();
+      if (!s) return;
+      // 서버가 단위를 붙여 보내도 숫자 항목은 숫자만 남김 (예: "120 MΩ" → "120")
+      const type = fieldType(field);
+      if (type === 'number' || type === 'ratio') {
+        const normalized = type === 'ratio' ? extractRatioValue(s) : extractNumberValue(s);
+        if (normalized !== null && normalized !== undefined && String(normalized).trim() !== '') s = String(normalized).trim();
       }
-    }
+      addUpdate(currentFk, { field, value: s, source: 'vision' });
+    });
 
-    // 서버가 매핑을 비워 보냈거나 일부만 보냈을 때: raw_text를 로컬 파서로 보완
+    // 2) OCR 원문(raw_text)은 전 서식 자동 라우팅으로 보완 (서식 선택 없이도 알맞은 서식에 입력)
     if (rawText) {
-      const mergedValues = Object.assign({}, rec.values);
-      updates.forEach(u => { mergedValues[u.field] = u.value; });
-      const localUpdates = parseFieldValues(rawText, fields, { values: mergedValues });
-      for (const u of localUpdates) {
-        if (!seen.has(u.field)) {
-          updates.push(u);
-          seen.add(u.field);
-        }
-      }
+      const routed = parseRoutedValues(rawText, { currentFk, valuesByForm });
+      routed.forEach(r => r.updates.forEach(u => addUpdate(r.fk, u)));
     }
 
-    if (!updates.length) {
+    const routes = [];
+    Array.from(updatesByFk.keys()).sort((a, b) => a - b).forEach(fk => {
+      const ups = updatesByFk.get(fk);
+      if (ups.length) routes.push({ fk, updates: ups });
+    });
+
+    if (!routes.length) {
       const msg = rawText
         ? '사진에서 서식 항목을 찾지 못했습니다. 직접 입력하거나 다시 촬영해 주세요.'
         : '사진에서 수치를 읽지 못했습니다. 직접 입력하거나 다시 촬영해 주세요.';
@@ -1535,29 +2157,23 @@
       return false;
     }
 
-    const applied = applyUpdates(updates, { label: tag === '데모 OCR' ? '데모 OCR' : 'OCR 스캔', source: 'ocr' });
-    if (!applied.length) {
+    const res = applyRouted(routes, { label: tag === '데모 OCR' ? '데모 OCR' : 'OCR 스캔', source: 'ocr' });
+    if (!res.applied.length) {
       setOcrStatus('OCR 결과가 현재 서식 항목과 맞지 않습니다.', 'warn');
       return false;
     }
-    setOcrStatus(`${tag} 성공 — ${applied.length}개 항목 자동 입력: ${applied.map(a => `${baseFieldName(a.field)} ${a.value}`).join(', ')}`, 'ok');
+    setOcrStatus(`${tag} 성공 — ${res.applied.length}개 항목 자동 입력: ${res.applied.map(a => `${baseFieldName(a.field)} ${a.value}`).join(', ')}`, 'ok');
     return true;
   }
 
   function runDemoOcr() {
     const demoText = buildDemoOcrText(idx);
-    setOcrStatus('데모 OCR 실행 — 샘플 텍스트를 현재 서식 항목에 자동 매핑합니다.');
+    setOcrStatus('데모 OCR 실행 — 샘플 텍스트를 전 서식 자동 라우팅으로 매핑합니다.');
     showOcrPreview('');
     showOcrRaw(demoText);
-    const fields = FORMS[idx].slice(1);
-    const updates = parseFieldValues(demoText, fields, { values: {} });
-    if (!updates.length) {
+    if (!applyOcrResult({ ok: true, raw_text: demoText, values: {} }, '데모 OCR')) {
       setOcrStatus('데모 매핑에 실패했습니다.', 'warn');
-      return;
     }
-    const values = {};
-    updates.forEach(u => { values[u.field] = u.value; });
-    applyOcrResult({ ok: true, raw_text: demoText, values }, '데모 OCR');
   }
 
   async function checkOcrServer() {
@@ -1741,17 +2357,23 @@
 
     // 요약/인쇄/내보내기
     $('btn-summary').onclick = showSummaryCurrent;
-    $('btn-summary-all').onclick = showSummaryAll;
-    $('btn-print-one').onclick = () => {
-      document.body.classList.remove('printing-all');
-      window.print();
-    };
-    $('btn-print-all').onclick = () => {
+    const printAll = () => {
       buildPrintAll();
       document.body.classList.add('printing-all');
       window.print();
       setTimeout(() => document.body.classList.remove('printing-all'), 600);
     };
+    $('btn-summary-all').onclick = showSummaryAll;
+    $('btn-print-one').onclick = () => {
+      document.body.classList.remove('printing-all');
+      window.print();
+    };
+    $('btn-print-all').onclick = printAll;
+
+    // 상단 바로가기: 작성 현황 · 전체 인쇄
+    if ($('btn-top-summary')) $('btn-top-summary').onclick = openSummaryPanel;
+    if ($('btn-top-print')) $('btn-top-print').onclick = printAll;
+    if ($('summary-close')) $('summary-close').onclick = () => { if ($('summary-panel')) $('summary-panel').hidden = true; };
     $('btn-export').onclick = e => {
       const s = $('site').value.trim() || '점검자료';
       const d = $('date').value || '';

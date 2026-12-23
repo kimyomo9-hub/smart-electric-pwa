@@ -32,13 +32,21 @@
 
   <div class="mode-strip" id="mode-strip">🌐 웹 앱 모드 (음성 자동 입력 지원 · 사진 첨부 + 데모 OCR) — 입력한 내용은 이 기기 브라우저에만 저장되며, 홈 화면에 추가하면 앱처럼 열립니다.</div>
 
+  <!-- 상단 바로가기: 작성 현황 · 전체 인쇄 -->
+  <div class="top-shortcuts controls" id="top-shortcuts" role="group" aria-label="상단 바로가기">
+    <button type="button" class="alt small" id="btn-top-summary">📊 작성 현황</button>
+    <button type="button" class="alt small" id="btn-top-print">🖨 전체 인쇄</button>
+  </div>
+
   <!-- 상단 1탭 되돌리기 배너 -->
   <div class="undo-banner" id="undo-banner" role="status" aria-live="polite" hidden>
     <div class="undo-info">
-      <strong>방금 입력됨</strong>
+      <strong id="undo-title">방금 입력됨</strong>
       <span id="undo-text"></span>
+      <div class="undo-jumps" id="undo-jumps" hidden></div>
     </div>
     <div class="undo-actions">
+      <button type="button" id="undo-finish" hidden>바로 마무리</button>
       <button type="button" id="undo-btn">↩ 되돌리기</button>
       <button type="button" id="undo-close" aria-label="배너 닫기">×</button>
     </div>
@@ -62,6 +70,9 @@
 
     <ul class="help-list">
       <li>항목 예: “절연저항 120 접지저항 5.2 누설전류 0.4”, “R상 45 S상 47 T상 46”</li>
+      <li><strong>서식 자동 선택</strong>: 서식을 고르지 않아도 항목 이름으로 알맞은 서식에 자동 입력됩니다. 예: “태양광 인버터 형식 SMA 정격용량 50” → 별지 9호, “1차 전압 22900 2차 전압 380 용량 500” → 별지 4호</li>
+      <li>한 문장에 여러 서식 항목이 섞여 있어도 서식별로 나눠 저장됩니다.</li>
+      <li>실측치가 남은 칸은 상단 <strong>📊 작성 현황</strong> → <strong>실측 마무리 열기</strong>로 바로 갑니다.</li>
       <li>명령 예: “별지 9호 이동”, “저장”, “누락 확인”, “되돌리기”, “스캔”</li>
       <li>잘못 들어가면 위에 뜨는 <strong>↩ 되돌리기</strong>를 한 번 누르세요.</li>
     </ul>
@@ -112,6 +123,16 @@
     </aside>
 
     <div class="content">
+      <!-- 작성 현황 패널: 서식별 자동 입력 / 남은 실측·미입력 -->
+      <section class="card summary-panel" id="summary-panel" aria-label="작성 현황" hidden>
+        <h2>
+          <span>📊 작성 현황 <span class="pill" id="summary-panel-pill">0 / 15</span></span>
+          <button type="button" class="alt small" id="summary-close">닫기</button>
+        </h2>
+        <p class="muted" id="summary-lead" style="margin:0"></p>
+        <div class="summary-list" id="summary-list"></div>
+      </section>
+
       <div class="chip-row controls" id="chip-row" aria-label="빠른 서식 선택"></div>
 
       <section class="card" id="active-form-card">
@@ -122,6 +143,7 @@
         <div class="meta-line">
           <span id="form-sub">별지 1호</span>
           <span id="form-pct">0% 입력</span>
+          <span id="form-remaining">실측 미입력 0개</span>
         </div>
         <div class="progress-wrap"><div class="progress-bar" id="form-bar"></div></div>
 

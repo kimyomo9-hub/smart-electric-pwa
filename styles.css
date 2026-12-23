@@ -102,6 +102,15 @@ header.app-header .sub { font-size: 12.5px; opacity: 0.86; margin-top: 2px; }
 }
 @media print { .mode-strip { display: none !important; } }
 
+/* 상단 바로가기(작성 현황 · 전체 인쇄) */
+.top-shortcuts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+.top-shortcuts button { margin: 0; }
+
 /* 상단 1탭 되돌리기 배너 */
 .undo-banner {
   position: sticky;
@@ -114,16 +123,35 @@ header.app-header .sub { font-size: 12.5px; opacity: 0.86; margin-top: 2px; }
   border: 2px solid var(--teal);
   box-shadow: 0 8px 24px rgba(16, 50, 79, 0.22);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   animation: bannerIn 0.22s ease-out;
 }
+@media (max-width: 480px) {
+  .undo-banner { flex-direction: column; align-items: stretch; }
+  .undo-banner .undo-info { flex: 0 0 auto; }
+  .undo-actions { justify-content: flex-end; }
+}
 @keyframes bannerIn {
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.undo-info { min-width: 0; font-size: 13.5px; line-height: 1.35; }
+.undo-info { min-width: 0; flex: 1 1 180px; font-size: 13.5px; line-height: 1.35; }
+.undo-jumps { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.undo-jumps button, .undo-actions #undo-finish {
+  width: auto;
+  min-height: 38px;
+  padding: 6px 11px;
+  font-size: 12.5px;
+  border-radius: 10px;
+  background: var(--navy);
+  color: var(--navy-ink);
+  border: 0;
+  font-weight: 800;
+}
+.undo-actions #undo-finish { background: var(--amber); color: #fff; }
 .undo-info strong { display: block; color: var(--teal); font-size: 12.5px; margin-bottom: 2px; }
 .undo-info span {
   display: -webkit-box;
@@ -132,7 +160,7 @@ header.app-header .sub { font-size: 12.5px; opacity: 0.86; margin-top: 2px; }
   overflow: hidden;
   word-break: break-all;
 }
-.undo-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.undo-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; justify-content: flex-end; }
 .undo-actions button {
   width: auto;
   min-height: 44px;
@@ -342,6 +370,13 @@ button.small { min-height: 44px; font-size: 14px; padding: 8px 12px; }
   100% { background: transparent; box-shadow: 0 0 0 0 rgba(29, 78, 216, 0); }
 }
 .field-item.just-undone { animation: fieldUndoFlash 2s ease-out; }
+@keyframes finishTargetPulse {
+  0% { background: rgba(14, 111, 104, 0.42); box-shadow: 0 0 0 3px rgba(14, 111, 104, 0.65); }
+  60% { background: rgba(14, 111, 104, 0.22); box-shadow: 0 0 0 3px rgba(14, 111, 104, 0.5); }
+  100% { background: rgba(14, 111, 104, 0.10); box-shadow: 0 0 0 2px rgba(14, 111, 104, 0.45); }
+}
+.field-item.finish-target { animation: finishTargetPulse 3.2s ease-out; }
+.field-item.finish-target input { border-color: var(--teal); background: var(--teal-soft); }
 
 .status-box {
   margin-top: 10px;
@@ -390,10 +425,49 @@ button.small { min-height: 44px; font-size: 14px; padding: 8px 12px; }
 .progress-bar { height: 100%; width: 0%; background: var(--teal); transition: width .2s ease; }
 .meta-line {
   display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
   justify-content: space-between;
   font-size: 13px;
   color: var(--ink-muted);
   margin-top: 6px;
+}
+
+.meta-line span.warn-text { color: var(--amber); font-weight: 700; }
+
+#active-form-card, .summary-panel { scroll-margin-top: 14px; }
+
+/* 작성 현황 패널 */
+.summary-panel h2 { gap: 10px; }
+.summary-panel h2 .pill { margin-left: 6px; }
+.summary-panel #summary-close { width: auto; flex-shrink: 0; }
+.summary-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.summary-row.is-started { border-color: var(--teal); }
+.summary-info { min-width: 0; flex: 1 1 auto; }
+.summary-info strong { display: block; font-size: 13.5px; word-break: break-word; }
+.summary-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.summary-badges .pill { white-space: normal; font-size: 11.5px; }
+.summary-row .summary-finish {
+  width: auto;
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: 6px 10px;
+  font-size: 13px;
+  min-width: 96px;
+}
+@media (max-width: 420px) {
+  .summary-row { flex-direction: column; align-items: stretch; }
+  .summary-row .summary-finish { width: 100%; }
 }
 
 .saved-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
@@ -521,7 +595,8 @@ button.small { min-height: 44px; font-size: 14px; padding: 8px 12px; }
 @media print {
   body { background: #fff; color: #000; }
   .controls, header.app-header, .chip-row, .undo-banner, .photo-card button,
-  .chat-link, .quick-card, .ocr-card, .live-transcript, .app-header .header-badges { display: none !important; }
+  .chat-link, .quick-card, .ocr-card, .live-transcript, .app-header .header-badges,
+  .summary-panel { display: none !important; }
   main { max-width: none; padding: 0; }
   .layout { display: block; }
   section.card { box-shadow: none; border: 1px solid #999; break-inside: avoid; }
