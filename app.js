@@ -1767,8 +1767,8 @@
         return '저장했습니다.';
       }
       case 'camera': {
-        if (source === 'voice') {
-          setStatus('“스캔” 명령을 들었습니다 — 화면의 📷 현장 스캔 버튼을 눌러 카메라를 열어 주세요.', 'warn');
+        if (source === 'voice' || source === 'ocr') {
+          if (source === 'voice') setStatus('“스캔” 명령을 들었습니다 — 화면의 📷 현장 스캔 버튼을 눌러 카메라를 열어 주세요.', 'warn');
           return '';
         }
         setStatus('카메라를 여는 중… 촬영하면 사진 첨부 후 OCR을 시도합니다.');
@@ -1776,8 +1776,8 @@
         return '';
       }
       case 'gallery': {
-        if (source === 'voice') {
-          setStatus('화면의 🖼 앨범에서 선택 버튼을 눌러 사진을 골라 주세요.', 'warn');
+        if (source === 'voice' || source === 'ocr') {
+          if (source === 'voice') setStatus('화면의 🖼 앨범에서 선택 버튼을 눌러 사진을 골라 주세요.', 'warn');
           return '';
         }
         setStatus('앨범에서 사진을 선택하세요.');
@@ -1807,9 +1807,12 @@
       const currentFk = formKey(idx);
       const valuesByForm = {};
       for (let fk = 0; fk < FORM_COUNT; fk++) valuesByForm[fk] = getRec(fk).values;
-      const routes = parseRoutedValues(remainder, { currentFk, activeField, valuesByForm });
+      // AI 사진 읽기(ocr)는 항목명이 없는 원문을 현재 선택 칸에 억지로 넣지 않는다(오인식 방지)
+      const routedOpts = { currentFk, valuesByForm };
+      if (source !== 'ocr') routedOpts.activeField = activeField;
+      const routes = parseRoutedValues(remainder, routedOpts);
       if (routes.length) {
-        const label = source === 'voice' ? '음성 입력' : '문장 입력';
+        const label = source === 'voice' ? '음성 입력' : source === 'ocr' ? 'AI 사진 읽기' : '문장 입력';
         const res = applyRouted(routes, { label, source });
         out.applied = res.applied;
         out.routes = res.routes;
@@ -2060,7 +2063,13 @@
     }
     setOcrStatus('사진을 처리하는 중…');
     try {
-      const dataUrl = await compressImage(file, 900, 0.72);
+      // 썸네일 첨부용(900px, 0.72 — 기존 유지)과 AI 읽기용(1280px, 0.85 — 글씨 선명하게) 별도 준비
+      const compressed = await Promise.all([
+        compressImage(file, 900, 0.72),
+        compressImage(file, 1280, 0.85)
+      ]);
+      const dataUrl = compressed[0];
+      const ocrDataUrl = compressed[1];
       showOcrPreview(dataUrl);
       showOcrRaw('');
       const rec = getRec(formKey(idx));
@@ -2068,9 +2077,15 @@
       rec.photos.push(dataUrl);
       saveCurrentForm(true);
       render();
+      if (isPreviewOpen()) renderPreview();
       if (IS_STATIC_HOST) {
-        setStatus('사진을 900px 이하로 압축해 현재 서식에 첨부했습니다. 웹 앱 모드에서는 사진 첨부까지 지원합니다.');
-        setOcrStatus('사진을 현재 서식에 첨부했습니다 — 웹 앱 모드에서는 서버 OCR 없이 사진 첨부 + 데모 OCR을 지원합니다.', 'ok');
+        if (!getAiKey()) {
+          const msg = '사진을 첨부했습니다. 글자를 자동 입력하려면 [⚙ AI 사진 설정]에 무료 Gemini 키를 넣어 주세요.';
+          setStatus(msg, 'warn');
+          setOcrStatus(msg, 'warn');
+          return;
+        }
+        await runGeminiOcr(ocrDataUrl);
         return;
       }
       setStatus('사진을 900px 이하로 압축해 현재 서식에 첨부했습니다. 서버 OCR로 수치를 읽는 중…');
@@ -2210,8 +2225,7 @@
     const badge = $('ocr-server-badge');
     if (!badge) return;
     if (IS_STATIC_HOST) {
-      badge.textContent = '웹 앱 모드 · 서버 OCR 없음';
-      badge.className = 'pill local';
+      updateAiStatusUI();
       return;
     }
     badge.textContent = '서버 OCR 확인 중…';
@@ -2240,6 +2254,343 @@
       badge.textContent = '서버 OCR: 미연결';
       badge.className = 'pill';
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 무료 Gemini 실사진 AI 읽기 — 브라우저에서 직접 호출, 키는 이 기기 localStorage에만
+  // (절대 코드·저장소·커밋에 넣지 않음. 공개 저장소로도, 외부 서버로도 전달하지 않음)
+  // ---------------------------------------------------------------------------
+  const AI_KEY_STORAGE = STORAGE_PREFIX + ':gemini-api-key';
+  const AI_MODEL_STORAGE = STORAGE_PREFIX + ':gemini-model';
+  const AI_DEFAULT_MODEL = 'gemini-2.5-flash';
+  const AI_MODEL_OPTIONS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const AI_OCR_PROMPT = [
+    '전기안전관리 현장 사진(명판, 태양광 모듈/인버터 라벨, 변압기, 차단기, 계측기 화면, 점검표)입니다.',
+    '사진에서 실제로 보이는 텍스트와 수치만 추출하세요. 보이지 않거나 반사광으로 흐린 값은 절대 추측하지 마세요.',
+    '다음 형식으로만 응답하세요: 1줄에 `항목명 값` (예: `인버터 형식 SMA`, `정격용량 50`, `입력전압범위 1000`, `출력전압 380`, `절연저항 120`, `접지저항 5.2`, `누설전류 0.4`, `R상 45`, `S상 47`, `T상 46`, `1차 전압 22900`, `2차 전압 380`, `용량 500`, `제조사 ...`, `제조번호 ...`, `유온 65`, `탭 3`, `모듈 용량 ...`).',
+    '읽은 글자가 전혀 없으면 NO_TEXT만 답하세요.',
+    '설명이나 마크다운 없이 그 줄들만 답하세요.'
+  ].join('\n');
+
+  function getAiKey() {
+    try { return String(localStorage.getItem(AI_KEY_STORAGE) || '').trim(); } catch (e) { return ''; }
+  }
+  function saveAiKey(key) {
+    try { localStorage.setItem(AI_KEY_STORAGE, key); return true; } catch (e) { return false; }
+  }
+  function removeAiKey() {
+    try { localStorage.removeItem(AI_KEY_STORAGE); } catch (e) { /* ignore */ }
+  }
+  function getAiModel() {
+    try {
+      const m = String(localStorage.getItem(AI_MODEL_STORAGE) || '').trim();
+      return AI_MODEL_OPTIONS.indexOf(m) >= 0 ? m : AI_DEFAULT_MODEL;
+    } catch (e) { return AI_DEFAULT_MODEL; }
+  }
+  function saveAiModel(model) {
+    try { localStorage.setItem(AI_MODEL_STORAGE, model); } catch (e) { /* ignore */ }
+  }
+  function isAiConfigured() { return !!getAiKey(); }
+
+  // 헤더 배지 · 모드 스트립 · OCR 카드 배지를 키 유무에 맞게 정직하게 갱신
+  function updateAiStatusUI() {
+    const on = isAiConfigured();
+    const badge = $('ai-status-badge');
+    if (badge) {
+      badge.textContent = on ? 'AI 사진 켜짐' : 'AI 사진 꺼짐';
+      badge.classList.toggle('on', on);
+    }
+    const strip = $('mode-strip');
+    if (strip) {
+      strip.textContent = on
+        ? '🌐 웹 앱 모드 · AI 사진 읽기 켜짐 — 사진을 찍거나 올리면 Gemini가 명판·계측기 글자를 읽어 알맞은 서식에 자동 입력합니다. 키는 이 기기(브라우저)에만 저장됩니다.'
+        : '🌐 웹 앱 모드 · 실사진 AI 꺼짐 (⚙ AI 사진 설정) — 무료 Gemini 키를 넣으면 사진 속 명판·계측기 글자를 읽어 자동 입력합니다. 입력한 내용은 이 기기 브라우저에만 저장되며, 홈 화면에 추가하면 앱처럼 열립니다.';
+    }
+    if (IS_STATIC_HOST) {
+      const pill = $('ocr-server-badge');
+      if (pill) {
+        pill.textContent = on ? '웹 앱 모드 · AI 사진 읽기 켜짐' : '웹 앱 모드 · 실사진 AI 꺼짐';
+        pill.className = on ? 'pill done' : 'pill local';
+      }
+    }
+  }
+
+  let aiDeleteArmTimer = null;
+  function disarmAiDelete() {
+    const btn = $('ai-key-delete');
+    if (btn) btn.textContent = '키 삭제';
+    clearTimeout(aiDeleteArmTimer);
+    aiDeleteArmTimer = null;
+  }
+
+  function openAiSettings() {
+    const modal = $('ai-key-modal');
+    if (!modal) return;
+    const input = $('ai-key-input');
+    if (input) { input.value = getAiKey(); input.type = 'password'; }
+    const toggle = $('ai-key-toggle');
+    if (toggle) { toggle.textContent = '👁 보기'; toggle.setAttribute('aria-pressed', 'false'); }
+    const sel = $('ai-model-select');
+    if (sel) sel.value = getAiModel();
+    const st = $('ai-key-status');
+    if (st) {
+      st.textContent = isAiConfigured()
+        ? '현재: AI 사진 켜짐 — 키가 이 기기(브라우저)에만 저장되어 있습니다.'
+        : '현재: AI 사진 꺼짐 — 무료 Gemini 키를 넣고 저장하면 사진 속 글자를 읽습니다.';
+      st.className = 'status-box';
+    }
+    disarmAiDelete();
+    modal.hidden = false;
+    document.body.classList.add('modal-open');
+    if (input && typeof input.focus === 'function') {
+      try { input.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function closeAiSettings() {
+    const modal = $('ai-key-modal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    document.body.classList.remove('modal-open');
+    disarmAiDelete();
+    const input = $('ai-key-input');
+    if (input) { input.value = ''; input.type = 'password'; }
+    const toggle = $('ai-key-toggle');
+    if (toggle) { toggle.textContent = '👁 보기'; toggle.setAttribute('aria-pressed', 'false'); }
+  }
+
+  function toggleAiKeyVisibility() {
+    const input = $('ai-key-input');
+    const btn = $('ai-key-toggle');
+    if (!input || !btn) return;
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    btn.textContent = show ? '🙈 숨기기' : '👁 보기';
+    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+  }
+
+  function saveAiSettings() {
+    const input = $('ai-key-input');
+    const sel = $('ai-model-select');
+    const st = $('ai-key-status');
+    const key = input ? String(input.value || '').trim() : '';
+    const model = sel && AI_MODEL_OPTIONS.indexOf(sel.value) >= 0 ? sel.value : AI_DEFAULT_MODEL;
+    if (!key) {
+      if (st) {
+        st.textContent = 'API 키를 입력해 주세요. 무료 키는 aistudio.google.com/apikey 에서 발급받을 수 있습니다.';
+        st.className = 'status-box warn';
+      }
+      setStatus('API 키를 입력해 주세요. 무료 키는 ⚙ AI 사진 설정의 aistudio.google.com/apikey 링크에서 발급받을 수 있습니다.', 'warn');
+      if (input && typeof input.focus === 'function') { try { input.focus(); } catch (e) { /* ignore */ } }
+      return false;
+    }
+    if (/\s/.test(key)) {
+      if (st) {
+        st.textContent = 'API 키에 공백이나 줄바꿈이 들어 있습니다. 복사한 키를 다시 확인해 주세요.';
+        st.className = 'status-box warn';
+      }
+      return false;
+    }
+    const ok = saveAiKey(key);
+    saveAiModel(model);
+    if (!ok) {
+      if (st) {
+        st.textContent = '이 브라우저에 저장하지 못했습니다(저장 공간 부족 또는 시크릿 모드).';
+        st.className = 'status-box warn';
+      }
+      return false;
+    }
+    updateAiStatusUI();
+    setOcrStatus('AI 사진 설정을 저장했습니다 — 이 기기(브라우저)에만 저장되며 공개 저장소·외부 서버로 보내지 않습니다. 이제 사진을 찍거나 올리면 글자를 읽습니다.', 'ok');
+    setStatus('AI 사진 읽기가 켜졌습니다. 이제 사진을 찍거나 올리면 Gemini가 글자를 읽어 서식 칸에 자동 입력합니다.', 'ok');
+    closeAiSettings();
+    return true;
+  }
+
+  function handleAiDeleteClick() {
+    const btn = $('ai-key-delete');
+    const st = $('ai-key-status');
+    if (!btn) return;
+    // 브라우저 확인창(confirm) 금지 — 4초 안에 한 번 더 누르는 2단계 확인
+    if (btn.dataset.armed !== '1') {
+      btn.dataset.armed = '1';
+      btn.textContent = '한 번 더 누르면 키를 삭제합니다';
+      if (st) {
+        st.textContent = '4초 안에 버튼을 한 번 더 누르면 이 기기에 저장된 Gemini 키를 삭제합니다.';
+        st.className = 'status-box warn';
+      }
+      clearTimeout(aiDeleteArmTimer);
+      aiDeleteArmTimer = setTimeout(disarmAiDelete, 4000);
+      return;
+    }
+    disarmAiDelete();
+    removeAiKey();
+    try { localStorage.removeItem(AI_MODEL_STORAGE); } catch (e) { /* ignore */ }
+    const input = $('ai-key-input');
+    if (input) input.value = '';
+    updateAiStatusUI();
+    if (st) {
+      st.textContent = '키를 삭제했습니다. 이 기기에서 AI 사진 읽기가 꺼졌습니다.';
+      st.className = 'status-box ok';
+    }
+    const msg = 'AI 키를 삭제했습니다. 사진을 첨부하면 첨부만 되고, 글자를 자동 입력하려면 ⚙ AI 사진 설정에 무료 Gemini 키를 다시 넣어 주세요.';
+    setOcrStatus(msg, 'warn');
+    setStatus(msg, 'warn');
+  }
+
+  function geminiErrorMessage(status, detail) {
+    const tail = detail ? ` (${String(detail).slice(0, 120)})` : '';
+    switch (status) {
+      case 400:
+        return 'Gemini 요청이 거부되었습니다(HTTP 400). ⚙ AI 사진 설정에서 API 키와 모델을 확인해 주세요.' + tail;
+      case 401:
+        return 'Gemini API 키가 올바르지 않습니다(HTTP 401). ⚙ AI 사진 설정에서 무료 키를 다시 확인해 주세요.';
+      case 403:
+        return 'Gemini API 키에 권한이 없습니다(HTTP 403). 키가 사용 중지되었거나 권한이 없는지 확인해 주세요.';
+      case 404:
+        return '선택한 모델을 찾을 수 없습니다(HTTP 404). ⚙ AI 사진 설정에서 모델을 gemini-2.5-flash로 다시 선택해 주세요.';
+      case 429:
+        return '무료 Gemini 사용 한도를 넘었습니다(HTTP 429). 잠시(1분) 뒤 다시 시도해 주세요.';
+      default:
+        if (status >= 500) return `Gemini 서버가 일시적으로 응답하지 않습니다(HTTP ${status}). 잠시 후 다시 시도해 주세요.`;
+        return `AI 사진 읽기 요청이 실패했습니다(HTTP ${status}). 잠시 후 다시 시도해 주세요.`;
+    }
+  }
+
+  function extractGeminiText(data) {
+    if (!data || typeof data !== 'object') return '';
+    const cands = Array.isArray(data.candidates) ? data.candidates : [];
+    for (const c of cands) {
+      const parts = c && c.content && Array.isArray(c.content.parts) ? c.content.parts : [];
+      const txt = parts.map(p => (p && typeof p.text === 'string') ? p.text : '').join('').trim();
+      if (txt) return txt;
+    }
+    return '';
+  }
+
+  function cleanGeminiOcrText(text) {
+    let t = String(text || '').trim();
+    t = t.replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '').trim();
+    return t;
+  }
+
+  async function callGeminiOcr(ocrDataUrl, key, model) {
+    const m = AI_MODEL_OPTIONS.indexOf(model) >= 0 ? model : AI_DEFAULT_MODEL;
+    const base64 = String(ocrDataUrl || '').replace(/^data:[^;]+;base64,/, '');
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(key)}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              { text: AI_OCR_PROMPT },
+              { inline_data: { mime_type: 'image/jpeg', data: base64 } }
+            ]
+          }],
+          generationConfig: { temperature: 0, maxOutputTokens: 1024 }
+        }),
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+      const raw = await res.text();
+      let data = null;
+      try { data = JSON.parse(raw); } catch (e) { data = null; }
+      if (!res.ok) {
+        const detail = data && data.error && data.error.message ? String(data.error.message) : '';
+        return { ok: false, status: res.status, message: geminiErrorMessage(res.status, detail) };
+      }
+      const text = extractGeminiText(data);
+      if (!text) {
+        return { ok: false, status: 0, message: '사진에서 읽을 수 있는 글자·숫자가 보이지 않습니다. 정면으로 가까이 다시 찍어 주세요.' };
+      }
+      return { ok: true, status: res.status, text };
+    } catch (err) {
+      clearTimeout(timer);
+      const aborted = err && err.name === 'AbortError';
+      return {
+        ok: false,
+        status: 0,
+        network: true,
+        message: aborted
+          ? 'AI 응답 시간이 초과되었습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.'
+          : '네트워크 오류로 AI 사진 읽기에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.'
+      };
+    }
+  }
+
+  // 진행 중 상태 표시 — 스피너/상태줄 (메인 · 미리보기 둘 다)
+  function setAiLoadingUI(on, text) {
+    const msg = text || 'AI가 사진 속 글자를 읽는 중...';
+    if (on) {
+      setStatus(msg);
+      setOcrStatus(msg);
+      const st = $('status');
+      if (st) st.classList.add('ai-loading');
+      const ocr = $('ocr-status');
+      if (ocr) ocr.classList.add('ai-loading');
+      if (isPreviewOpen() && $('preview-status')) {
+        $('preview-status').classList.add('ai-loading');
+        $('preview-status').hidden = false;
+      }
+    } else {
+      ['status', 'ocr-status', 'preview-status'].forEach(id => {
+        const el = $(id);
+        if (el) el.classList.remove('ai-loading');
+      });
+    }
+  }
+
+  async function runGeminiOcr(ocrDataUrl) {
+    const key = getAiKey();
+    if (!key) {
+      const msg = '사진을 첨부했습니다. 글자를 자동 입력하려면 [⚙ AI 사진 설정]에 무료 Gemini 키를 넣어 주세요.';
+      setStatus(msg, 'warn');
+      setOcrStatus(msg, 'warn');
+      return false;
+    }
+    setAiLoadingUI(true);
+    let result;
+    try {
+      result = await callGeminiOcr(ocrDataUrl, key, getAiModel());
+    } catch (err) {
+      result = { ok: false, status: 0, message: '네트워크 오류로 AI 사진 읽기에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.' };
+    }
+    setAiLoadingUI(false);
+    if (!result.ok) {
+      setOcrStatus(result.message, 'warn');
+      setStatus(result.message, 'warn');
+      return false;
+    }
+    const rawText = cleanGeminiOcrText(result.text);
+    showOcrRaw(rawText);
+    const squeezed = rawText.replace(/[`"'.\s]/g, '').toUpperCase();
+    if (/^NO[_ ]?TEXT/g.test(rawText.toUpperCase()) || squeezed === 'NOTEXT') {
+      const msg = '사진에서 읽을 수 있는 글자·숫자가 보이지 않습니다. 정면으로 가까이 다시 찍어 주세요.';
+      setOcrStatus(msg, 'warn');
+      setStatus(msg, 'warn');
+      return false;
+    }
+    // 응답 텍스트를 기존 handleUtterance(text, 'ocr') → parseRoutedValues → applyRouted로 넘겨
+    // 전 서식 자동 라우팅 + 미리보기 초록 하이라이트 + 스크롤 + 통합 되돌리기
+    let out = null;
+    try {
+      out = handleUtterance(rawText, 'ocr');
+    } catch (err) {
+      out = null;
+    }
+    if (out && out.applied && out.applied.length) {
+      const line = out.applied.map(a => `${baseFieldName(a.field)} ${a.value}`).join(', ');
+      setOcrStatus(`AI 사진 읽기 성공 — ${out.applied.length}개 항목 자동 입력: ${line}`, 'ok');
+      return true;
+    }
+    const nm = '사진에서 글자는 읽었지만 서식 항목과 맞는 값을 찾지 못했습니다. 아래 "OCR이 읽은 원문"을 참고해 직접 입력하거나 다시 찍어 주세요.';
+    setOcrStatus(nm, 'warn');
+    setStatus(nm, 'warn');
+    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -2755,7 +3106,28 @@
       if (e.key === 'Enter') { e.preventDefault(); if ($('preview-apply')) $('preview-apply').click(); }
     });
     document.addEventListener('keydown', e => {
-      if ((e.key === 'Escape' || e.key === 'Esc') && isPreviewOpen()) closePreview();
+      if (e.key === 'Escape' || e.key === 'Esc') {
+        const aiModal = $('ai-key-modal');
+        if (aiModal && !aiModal.hidden) { closeAiSettings(); return; }
+        if (isPreviewOpen()) closePreview();
+      }
+    });
+
+    // AI 사진 설정(무료 Gemini 키 — 이 기기 localStorage에만 저장)
+    const bindAiClick = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+    bindAiClick('btn-ai-settings', openAiSettings);
+    bindAiClick('btn-ai-settings-ocr', openAiSettings);
+    bindAiClick('preview-ai-settings', openAiSettings);
+    bindAiClick('ai-key-close', closeAiSettings);
+    bindAiClick('ai-key-close-x', closeAiSettings);
+    bindAiClick('ai-key-save', saveAiSettings);
+    bindAiClick('ai-key-delete', handleAiDeleteClick);
+    bindAiClick('ai-key-toggle', toggleAiKeyVisibility);
+    const aiModalEl = $('ai-key-modal');
+    if (aiModalEl) aiModalEl.addEventListener('click', e => { if (e.target === aiModalEl) closeAiSettings(); });
+    const aiKeyInputEl = $('ai-key-input');
+    if (aiKeyInputEl) aiKeyInputEl.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); saveAiSettings(); }
     });
     if ($('summary-close')) $('summary-close').onclick = () => { if ($('summary-panel')) $('summary-panel').hidden = true; };
     $('btn-export').onclick = e => {
@@ -2820,6 +3192,7 @@
     // 카메라·앨범·데모 OCR
     const cameraInput = $('camera-input');
     const galleryInput = $('gallery-input');
+    const previewPhotoInput = $('preview-photo-input');
     const openCamera = () => {
       setStatus('후면 카메라를 여는 중… 촬영하면 사진 첨부 후 OCR을 시도합니다.');
       cameraInput.click();
@@ -2838,6 +3211,15 @@
       galleryInput.value = '';
       handleImageFile(f);
     };
+    // 미리보기 상단 바의 📷 사진: 표를 보면서 바로 사진을 찍거나 올려 칸이 채워지는 걸 봅니다
+    if ($('preview-photo') && previewPhotoInput) {
+      $('preview-photo').onclick = () => previewPhotoInput.click();
+      previewPhotoInput.onchange = () => {
+        const f = previewPhotoInput.files && previewPhotoInput.files[0];
+        previewPhotoInput.value = '';
+        handleImageFile(f);
+      };
+    }
 
     // PWA 설치 안내
     window.addEventListener('beforeinstallprompt', e => {
@@ -2876,7 +3258,8 @@
     window.addEventListener('offline', updateOnline);
     updateOnline();
 
-    // 서버 OCR 상태 점검
+    // 서버 OCR 상태 점검 (정적 호스팅에서는 AI 사진 설정 상태 배지로 표시)
+    updateAiStatusUI();
     checkOcrServer();
 
     // 서비스 워커 등록 (HTTPS/localhost에서만)

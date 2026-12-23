@@ -1,5 +1,5 @@
 /* 스마트 전기안전관리 V3 서비스 워커 — 오프라인 정적 캐시 */
-const CACHE_VERSION = 'smart-electric-pwa-v3-v3';
+const CACHE_VERSION = 'smart-electric-pwa-v3-v4';
 const BASE_URL = new URL('./', self.location.href).href;
 const APP_SHELL = [
   BASE_URL,
