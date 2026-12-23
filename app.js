@@ -952,9 +952,17 @@
 
   function setStatus(text, tone) {
     const el = $('status');
-    if (!el) return;
-    el.textContent = text;
-    el.className = 'status-box' + (tone ? ' ' + tone : '');
+    if (el) {
+      el.textContent = text;
+      el.className = 'status-box' + (tone ? ' ' + tone : '');
+    }
+    // 미리보기가 열려 있으면 상단 슬림 바에도 같은 안내를 보여 줍니다.
+    if (isPreviewOpen() && $('preview-status')) {
+      const pv = $('preview-status');
+      pv.textContent = text || '';
+      pv.className = 'preview-status' + (tone ? ' ' + tone : '');
+      pv.hidden = !text;
+    }
   }
 
   function loadIndex() {
@@ -1557,6 +1565,7 @@
     render();
     const curSnap = forms.find(f => f.fk === formKey(idx));
     if (curSnap) flashFields(curSnap.changedFields, 'just-undone');
+    if (isPreviewOpen()) renderPreview();
     hideUndoBanner();
     const msg = `되돌렸습니다: ${allChanged.map(baseFieldName).join(', ')}`;
     setStatus(msg, 'ok');
@@ -1630,6 +1639,11 @@
       activeField = 0;
     }
     render();
+    // 통짜 미리보기가 열려 있으면 표를 다시 그리고, 자동 입력된 칸으로 스크롤 + 초록 하이라이트
+    if (isPreviewOpen()) {
+      renderPreview();
+      highlightPreviewFields(appliedAll, 'just-auto');
+    }
     const curFk = formKey(idx);
     const curSnap = snapForms.find(f => f.fk === curFk);
     if (curSnap) flashFields(curSnap.changedFields, 'just-filled', 2200);
@@ -1719,6 +1733,8 @@
         render();
         const msg = `별지 ${cmd.formNumber}호 · ${FORMS[idx][0]}(으)로 이동했습니다.`;
         setStatus(msg, 'ok');
+        if (isPreviewOpen()) renderPreview();
+        scrollPreviewToForm(formKey(cmd.index));
         return msg;
       }
       case 'next_form': {
@@ -1815,6 +1831,19 @@
       btn.classList.toggle('listening', isListening || wantListening);
       btn.textContent = (isListening || wantListening) ? '⏹ 음성 입력 중지' : '🎙 음성으로 입력';
       btn.setAttribute('aria-pressed', (isListening || wantListening) ? 'true' : 'false');
+    }
+    // 미리보기 상단 음성 버튼도 같은 상태로
+    const pvBtn = $('preview-voice');
+    if (pvBtn) {
+      pvBtn.classList.toggle('listening', isListening || wantListening);
+      pvBtn.textContent = (isListening || wantListening) ? '⏹ 중지' : '🎙 음성';
+      pvBtn.setAttribute('aria-pressed', (isListening || wantListening) ? 'true' : 'false');
+    }
+    if (isPreviewOpen() && (isListening || wantListening) && $('preview-status')) {
+      const pvStatus = $('preview-status');
+      pvStatus.textContent = interimText ? '듣는 중… ' + interimText : '🎙 듣는 중… 말씀하세요.';
+      pvStatus.className = 'preview-status';
+      pvStatus.hidden = false;
     }
     if (live) {
       if (isListening || wantListening) {
@@ -1928,7 +1957,8 @@
       const ok = setupRecognition();
       if (!ok) {
         setStatus('이 브라우저는 직접 음성인식을 지원하지 않습니다. 아래 문장 입력칸을 탭한 뒤 삼성 키보드의 마이크 버튼을 눌러 말씀하세요.', 'warn');
-        if ($('spoken')) $('spoken').focus();
+        const target = (isPreviewOpen() && $('preview-spoken')) ? $('preview-spoken') : $('spoken');
+        if (target) target.focus();
         return;
       }
     }
@@ -2213,6 +2243,338 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 통짜 서식 미리보기 — 종이 점검표(표) 양식 그대로 보며 바로 입력·자동 입력 확인
+  // ---------------------------------------------------------------------------
+  let previewMode = 'all';
+  let previewSite = '';
+  let previewDate = '';
+  let previewRows = new Map();     // "fk::field" → { tr, input, fk, name, meta }
+  let previewSheets = new Map();   // fk → article
+  let previewFlashTimers = new Map();
+  let previewSaveTimer = null;
+  let previewSaveFk = null;
+
+  function isPreviewOpen() {
+    const sheet = $('preview-sheet');
+    return !!(sheet && !sheet.hidden);
+  }
+
+  function previewFormsList(mode) {
+    const list = [];
+    for (let fk = 0; fk < FORM_COUNT; fk++) {
+      const { filled } = countFilled(fk);
+      if (mode === 'filled' && filled === 0) continue;
+      list.push(fk);
+    }
+    // 안전공사 참고 2종은 값이 있을 때만 함께 표시
+    for (let fk = FORM_COUNT; fk < FORMS.length; fk++) {
+      const { filled } = countFilled(fk);
+      if (filled > 0) list.push(fk);
+    }
+    return list;
+  }
+
+  function previewMetaText(fk) {
+    const st = countFilled(fk);
+    return `${previewSite} · ${previewDate} · 입력 완료 ${st.filled}/${st.total}`;
+  }
+
+  function applyPreviewRowState(entry) {
+    const tr = entry.tr;
+    const input = entry.input;
+    const filled = String(input.value || '').trim() !== '';
+    const measured = isMeasuredField(entry.name);
+    tr.classList.toggle('is-filled', filled);
+    tr.classList.toggle('is-missing', !filled);
+    tr.classList.toggle('is-missing-measured', !filled && measured);
+    input.classList.toggle('miss-measured', !filled && measured);
+    input.classList.toggle('miss-plain', !filled && !measured);
+  }
+
+  // 미리보기 표에서 고친 값을 현재 서식 화면(같은 서식일 때)에도 바로 반영
+  function syncMainField(fk, name, value) {
+    const fieldsEl = $('fields');
+    if (!fieldsEl || formKey(idx) !== fk) return;
+    const item = Array.from(fieldsEl.children).find(it => it.dataset && it.dataset.field === name);
+    if (item) {
+      const mi = item.children[1];
+      if (mi && mi.value !== value) mi.value = value;
+      item.classList.toggle('is-filled', String(value || '').trim() !== '');
+    }
+    updateFormProgress();
+    renderCalc(fk);
+  }
+
+  function schedulePreviewSave(fk) {
+    previewSaveFk = fk;
+    clearTimeout(previewSaveTimer);
+    previewSaveTimer = setTimeout(() => {
+      previewSaveTimer = null;
+      if (previewSaveFk !== null) saveFormRec(previewSaveFk, true);
+    }, 450);
+  }
+
+  function flushPreviewSave() {
+    if (previewSaveTimer) {
+      clearTimeout(previewSaveTimer);
+      previewSaveTimer = null;
+    }
+    if (previewSaveFk !== null) {
+      saveFormRec(previewSaveFk, true);
+      previewSaveFk = null;
+    }
+  }
+
+  function buildPreviewSheet(fk) {
+    const rec = getRec(fk);
+    const names = FORMS[fk].slice(1);
+    const isRef = fk >= FORM_COUNT;
+    const article = document.createElement('article');
+    article.className = 'preview-form';
+    article.dataset.fk = String(fk);
+
+    const head = document.createElement('header');
+    head.className = 'preview-form-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'preview-form-title';
+    const h3 = document.createElement('h3');
+    h3.textContent = isRef ? `${FORMS[fk][0]} (참고 · 별지 ${formKey(fk) + 1}호 공유)` : `별지 ${fk + 1}호 · ${FORMS[fk][0]}`;
+    const meta = document.createElement('div');
+    meta.className = 'preview-form-meta';
+    meta.textContent = previewMetaText(fk);
+    titleWrap.append(h3, meta);
+
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'alt small preview-edit';
+    edit.textContent = '수정하기';
+    edit.dataset.fk = String(fk);
+    edit.onclick = () => editFromPreview(fk);
+    head.append(titleWrap, edit);
+    article.append(head);
+
+    const table = document.createElement('table');
+    table.className = 'preview-table';
+    const thead = document.createElement('thead');
+    const hrow = document.createElement('tr');
+    const h0 = document.createElement('th'); h0.textContent = '항목명';
+    const h1 = document.createElement('th'); h1.textContent = '값 / 결과';
+    hrow.append(h0, h1);
+    thead.append(hrow);
+    table.append(thead);
+
+    const tbody = document.createElement('tbody');
+    names.forEach(name => {
+      const measured = isMeasuredField(name);
+      const tr = document.createElement('tr');
+      tr.className = 'preview-row';
+      tr.dataset.fk = String(fk);
+      tr.dataset.field = name;
+
+      const th = document.createElement('th');
+      th.scope = 'row';
+      th.textContent = name;
+
+      const td = document.createElement('td');
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'preview-input';
+      inp.value = String(rec.values[name] || '');
+      inp.autocomplete = 'off';
+      inp.dataset.fk = String(fk);
+      inp.dataset.field = name;
+      inp.placeholder = measured ? '실측 미입력' : '미입력';
+      inp.setAttribute('aria-label', `${name} 값`);
+      if (fieldType(name) === 'number' || fieldType(name) === 'ratio') inp.inputMode = 'decimal';
+
+      const entry = { tr, input: inp, fk, name, meta };
+      applyPreviewRowState(entry);
+      inp.oninput = () => {
+        const r = getRec(fk);
+        r.values[name] = inp.value;
+        r.review = '미검토';
+        applyPreviewRowState(entry);
+        meta.textContent = previewMetaText(fk);
+        if ($('review') && formKey(idx) === fk) $('review').value = r.review;
+        syncMainField(fk, name, inp.value);
+        updateOverallBadge();
+        schedulePreviewSave(fk);
+      };
+      inp.onfocus = () => { activeField = Math.max(0, names.indexOf(name)); };
+      td.append(inp);
+      tr.append(th, td);
+      tbody.append(tr);
+      previewRows.set(fk + '::' + name, entry);
+    });
+    if (rec.note && String(rec.note).trim()) {
+      const tr = document.createElement('tr');
+      tr.className = 'preview-row preview-note-row';
+      const th = document.createElement('th'); th.scope = 'row'; th.textContent = '점검 의견';
+      const td = document.createElement('td'); td.className = 'preview-value preview-note'; td.textContent = rec.note;
+      tr.append(th, td);
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    article.append(table);
+
+    if (rec.review && rec.review !== '미검토') {
+      const rv = document.createElement('div');
+      rv.className = 'preview-review';
+      rv.textContent = `검토 상태: ${rec.review}`;
+      article.append(rv);
+    }
+
+    if ((rec.photos || []).length) {
+      const pg = document.createElement('div');
+      pg.className = 'preview-photos';
+      rec.photos.forEach((src, i) => {
+        const im = document.createElement('img');
+        im.src = src;
+        im.alt = `${FORMS[fk][0]} 첨부 사진 ${i + 1}`;
+        pg.append(im);
+      });
+      article.append(pg);
+    }
+    return article;
+  }
+
+  function renderPreview() {
+    const body = $('preview-body');
+    if (!body) return;
+    body.replaceChildren();
+    previewRows = new Map();
+    previewSheets = new Map();
+    previewFlashTimers.forEach(t => clearTimeout(t));
+    previewFlashTimers = new Map();
+
+    previewSite = $('site').value.trim() || '(사업장 미입력)';
+    previewDate = $('date').value || '(점검일 미입력)';
+    if ($('preview-sub')) $('preview-sub').textContent = `${previewSite} · ${previewDate}`;
+
+    [['all', 'preview-tab-all'], ['filled', 'preview-tab-filled']].forEach(pair => {
+      const b = $(pair[1]);
+      if (!b) return;
+      const active = previewMode === pair[0];
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    const legend = document.createElement('div');
+    legend.className = 'preview-legend';
+    const guide = document.createElement('span');
+    guide.className = 'preview-guide';
+    guide.textContent = '칸을 바로 탭해 입력·수정 · 위 입력줄에 말하면 알맞은 서식이 자동으로 채워집니다';
+    const lgMeasured = document.createElement('span');
+    lgMeasured.className = 'preview-legend-item';
+    const bMeasured = document.createElement('span');
+    bMeasured.className = 'missing-badge warn';
+    bMeasured.textContent = '실측 미입력';
+    lgMeasured.append(bMeasured, ' 실측·시험 칸');
+    const lgPlain = document.createElement('span');
+    lgPlain.className = 'preview-legend-item';
+    const bPlain = document.createElement('span');
+    bPlain.className = 'missing-badge';
+    bPlain.textContent = '미입력';
+    lgPlain.append(bPlain, ' 일반 항목');
+    legend.append(guide, lgMeasured, lgPlain);
+
+    const fks = previewFormsList(previewMode);
+    if (!fks.length) {
+      body.append(legend);
+      const empty = document.createElement('div');
+      empty.className = 'preview-empty';
+      empty.textContent = '아직 작성된 서식이 없습니다. 위 입력줄에 말하거나 각 서식 칸에 직접 입력하면 여기에 모아 보여 줍니다.';
+      body.append(empty);
+      return;
+    }
+
+    body.append(legend);
+    fks.forEach(fk => {
+      const article = buildPreviewSheet(fk);
+      previewSheets.set(fk, article);
+      body.append(article);
+    });
+    if (previewMode === 'all' && !fks.some(fk => fk >= FORM_COUNT)) {
+      const fn = document.createElement('div');
+      fn.className = 'preview-footnote';
+      fn.textContent = '안전공사 참고 2종(변압기·계전기)은 입력값이 있을 때 이 목록 끝에 함께 표시됩니다.';
+      body.append(fn);
+    }
+  }
+
+  // 자동 입력된 칸: 부드럽게 스크롤 + 초록 하이라이트
+  function highlightPreviewFields(applied, cls) {
+    if (!applied || !applied.length) return;
+    const klass = cls || 'just-auto';
+    let first = null;
+    applied.forEach(a => {
+      const entry = previewRows.get(a.fk + '::' + a.field);
+      if (!entry) return;
+      const tr = entry.tr;
+      tr.classList.remove('just-auto', 'just-undone');
+      void tr.offsetWidth;
+      tr.classList.add(klass);
+      const key = a.fk + '::' + a.field;
+      const old = previewFlashTimers.get(key);
+      if (old) clearTimeout(old);
+      const timer = setTimeout(() => {
+        tr.classList.remove(klass);
+        previewFlashTimers.delete(key);
+      }, 3200);
+      previewFlashTimers.set(key, timer);
+      if (!first) first = entry;
+    });
+    if (first && typeof first.tr.scrollIntoView === 'function') {
+      first.tr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+
+  function scrollPreviewToForm(fk) {
+    if (!isPreviewOpen()) return;
+    const el = previewSheets.get(fk);
+    if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function openPreview(mode) {
+    if (mode === 'all' || mode === 'filled') previewMode = mode;
+    const sheet = $('preview-sheet');
+    if (!sheet) return;
+    sheet.hidden = false;
+    document.body.classList.add('preview-open');
+    renderPreview();
+    if (typeof sheet.scrollTo === 'function') sheet.scrollTo(0, 0); else sheet.scrollTop = 0;
+    if ($('preview-status')) { $('preview-status').hidden = true; $('preview-status').textContent = ''; }
+    const focusEl = $('preview-close');
+    if (focusEl && typeof focusEl.focus === 'function') {
+      try { focusEl.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function closePreview() {
+    const sheet = $('preview-sheet');
+    if (!sheet || sheet.hidden) return;
+    flushPreviewSave();
+    sheet.hidden = true;
+    document.body.classList.remove('preview-open', 'printing-preview');
+    if ($('preview-status')) $('preview-status').hidden = true;
+    render();
+  }
+
+  // 미리보기의 [수정하기]: 미리보기를 닫고 해당 서식의 첫 빈 실측 칸(없으면 서식 상단)으로 이동
+  function editFromPreview(fk) {
+    const target = (fk >= 0 && fk < FORM_COUNT) ? fk : formKey(fk);
+    closePreview();
+    openFinish(target);
+  }
+
+  function printPreview() {
+    if (!isPreviewOpen()) return;
+    document.body.classList.add('printing-preview');
+    window.print();
+    setTimeout(() => document.body.classList.remove('printing-preview'), 600);
+  }
+
+  // ---------------------------------------------------------------------------
   // 인쇄 · JSON 내보내기
   // ---------------------------------------------------------------------------
   function buildPrintAll() {
@@ -2373,6 +2735,28 @@
     // 상단 바로가기: 작성 현황 · 전체 인쇄
     if ($('btn-top-summary')) $('btn-top-summary').onclick = openSummaryPanel;
     if ($('btn-top-print')) $('btn-top-print').onclick = printAll;
+
+    // 통짜 서식 미리보기 (상단 바로가기 · 점검/내보내기 카드 · 내부 도구)
+    if ($('btn-top-preview')) $('btn-top-preview').onclick = () => openPreview('all');
+    if ($('btn-preview')) $('btn-preview').onclick = () => openPreview('all');
+    if ($('preview-close')) $('preview-close').onclick = closePreview;
+    if ($('preview-print')) $('preview-print').onclick = printPreview;
+    if ($('preview-tab-all')) $('preview-tab-all').onclick = () => { previewMode = 'all'; renderPreview(); };
+    if ($('preview-tab-filled')) $('preview-tab-filled').onclick = () => { previewMode = 'filled'; renderPreview(); };
+    if ($('preview-voice')) $('preview-voice').onclick = toggleVoice;
+    if ($('preview-apply')) $('preview-apply').onclick = () => {
+      const pvInput = $('preview-spoken');
+      const text = pvInput ? pvInput.value.trim() : '';
+      if (!text) { setStatus('입력할 문장을 적어 주세요. 예: "절연저항 120 접지저항 5.2"', 'warn'); return; }
+      const res = handleUtterance(text, 'text');
+      if (res.applied.length || res.commands.length) { if (pvInput) pvInput.value = ''; }
+    };
+    if ($('preview-spoken')) $('preview-spoken').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); if ($('preview-apply')) $('preview-apply').click(); }
+    });
+    document.addEventListener('keydown', e => {
+      if ((e.key === 'Escape' || e.key === 'Esc') && isPreviewOpen()) closePreview();
+    });
     if ($('summary-close')) $('summary-close').onclick = () => { if ($('summary-panel')) $('summary-panel').hidden = true; };
     $('btn-export').onclick = e => {
       const s = $('site').value.trim() || '점검자료';

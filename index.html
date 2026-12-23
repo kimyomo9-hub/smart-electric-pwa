@@ -32,10 +32,11 @@
 
   <div class="mode-strip" id="mode-strip">🌐 웹 앱 모드 (음성 자동 입력 지원 · 사진 첨부 + 데모 OCR) — 입력한 내용은 이 기기 브라우저에만 저장되며, 홈 화면에 추가하면 앱처럼 열립니다.</div>
 
-  <!-- 상단 바로가기: 작성 현황 · 전체 인쇄 -->
+  <!-- 상단 바로가기: 작성 현황 · 전체 인쇄 · 서식 미리보기 -->
   <div class="top-shortcuts controls" id="top-shortcuts" role="group" aria-label="상단 바로가기">
     <button type="button" class="alt small" id="btn-top-summary">📊 작성 현황</button>
     <button type="button" class="alt small" id="btn-top-print">🖨 전체 인쇄</button>
+    <button type="button" class="alt small preview-top-btn" id="btn-top-preview">📄 서식 미리보기</button>
   </div>
 
   <!-- 상단 1탭 되돌리기 배너 -->
@@ -117,6 +118,7 @@
           <button type="button" id="btn-print-one" class="alt small">현재 서식 인쇄</button>
           <button type="button" id="btn-print-all" class="alt small">전체 인쇄</button>
         </div>
+        <button type="button" id="btn-preview" class="alt small preview-card-btn">📄 서식 미리보기</button>
         <a id="btn-export" class="chat-link" download="점검자료.json" href="#">점검자료 JSON 내보내기</a>
         <p class="muted" style="margin:10px 0 0">공식 제출용이 아닌 현장 기록용입니다. 사진은 자동으로 줄여 저장합니다(최대 900px JPEG). 미측정값은 적합으로 처리하지 않습니다.</p>
       </section>
@@ -205,6 +207,34 @@
     </div>
   </div>
 </main>
+
+<!-- 통짜 서식 미리보기: 종이 점검표(표) 양식 그대로 화면 전체에 펼쳐 보기 -->
+<section class="preview-sheet" id="preview-sheet" role="dialog" aria-modal="true" aria-labelledby="preview-title" hidden>
+  <div class="preview-sticky">
+    <div class="preview-bar">
+      <div class="preview-bar-info">
+        <strong id="preview-title">📄 서식 미리보기</strong>
+        <span class="preview-sub" id="preview-sub"></span>
+      </div>
+      <div class="preview-bar-actions">
+        <button type="button" id="preview-close" aria-label="미리보기 닫기">✕ 닫기</button>
+        <button type="button" id="preview-print">🖨 인쇄 / PDF 저장</button>
+      </div>
+    </div>
+    <div class="preview-toggles" role="group" aria-label="미리보기 보기 전환">
+      <button type="button" class="preview-tab active" id="preview-tab-all" aria-pressed="true">전체 서식 (15종)</button>
+      <button type="button" class="preview-tab" id="preview-tab-filled" aria-pressed="false">작성된 서식만</button>
+    </div>
+    <!-- 통짜 서식 표를 보면서 바로 말하거나 입력 → 전 서식 자동 라우팅으로 해당 칸이 채워짐 -->
+    <div class="preview-input-bar" role="group" aria-label="미리보기에서 바로 입력">
+      <button type="button" class="preview-voice-btn" id="preview-voice" aria-pressed="false">🎙 음성</button>
+      <input id="preview-spoken" type="text" autocomplete="off" placeholder='표를 보며 말하거나 입력' aria-label="미리보기 문장 입력">
+      <button type="button" class="preview-apply-btn" id="preview-apply">적용</button>
+    </div>
+    <div class="preview-status" id="preview-status" role="status" hidden></div>
+  </div>
+  <div class="preview-body" id="preview-body"></div>
+</section>
 
 <script src="app.js" defer></script>
 </body>
